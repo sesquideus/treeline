@@ -264,6 +264,13 @@ def ensure(t, why):
         entry['island'] = True
     new[k] = entry
     entry['parent'] = parent_ref(t)
+    if entry['parent'] is None and not t['border'] and 'col' in t:
+        entry['parent'] = parent_ref(t, proven=False)
+        if entry['parent'] is not None:
+            entry['notes'].append('Its prominence parent is the one the 1 m data shows, not yet proven: the way to it '
+                                  'crosses a top at the edge of the data.')
+            review['parent not proven (the walk crosses the edge of the data): given, as no parent is worse'].append(
+                dict(at=list(k), p=t['p'], parent=entry['parent']))
     return entry['key']
 
 
@@ -277,16 +284,27 @@ def twin(t):
     return next((s for s in c if s.pk not in matched), None)
 
 
-def parent_ref(t):
-    """ The run's parent of `t` where it is proven: an existing summit, or a new one. Else None. """
-    if 'parent' not in t or not t['parent_proven']:
+def parent_ref(t, proven=True):
+    """
+    The run's parent of `t`: an existing summit, or a new one; None if there is none to give. Only a
+    proven one (`parent_proven`: no data beyond can change it) by default; `proven=False` also the
+    parent the data shows where its walk crosses a top at the edge of the data, for a settled top
+    the database has no parent for: a summit with a key col and no parent is admissible only at the
+    border (the user, 2026-11-26), and those are listed for review.
+    """
+    if 'parent' not in t or (proven and not t['parent_proven']):
         return None
     k = tuple(t['parent'])
     pt = by_pos[k]
     s = claimed[k][0] if len(claimed.get(k, [])) == 1 else db_near(k, SAME)
     if s:
         return dict(pk=s.pk, name=s.point.name)
-    if pt['model'] or named_db(k, FAR_NAMED) or twin(pt) or ('col' in pt and dist(pt['top'], pt['col']) < NEEDLE):
+    # the database's summit for that top where it stands off it: a named one near, or one of its height
+    # (the same peak, misplaced; matched to no top of its own)
+    s = twin(pt) or named_db(k, FAR_NAMED)
+    if s is not None and egm(s.point) > t['h']:         # higher than the child, as a parent must be
+        return dict(pk=s.pk, name=s.point.name)
+    if pt['model'] or s is not None or ('col' in pt and dist(pt['top'], pt['col']) < NEEDLE):
         return None             # no new summit beyond the lidar, nor where the database may hold it
     return dict(new=ensure(pt, 'the parent of a summit there'))
 
@@ -360,6 +378,11 @@ for s, t in pairs:
     pr = parent_ref(t)
     if pr is None and s.prominence_parent_id:
         pr = dict(pk=s.prominence_parent_id, name=s.prominence_parent.point.name)
+    elif pr is None:            # no parent in the database, none proven: the one the data shows
+        pr = parent_ref(t, proven=False)
+        if pr is not None:
+            review['parent not proven (the walk crosses the edge of the data): given, as no parent is worse'].append(
+                dict(summit=label(s), parent=pr.get('name') or pr.get('new')))
     same_parent = (pr is None and not s.prominence_parent_id) or (
         pr is not None and pr.get('pk') == s.prominence_parent_id)
     col_dh = abs(egm(kc) - t['col_h']) if kc else 0
