@@ -29,7 +29,7 @@ import tileindex  # noqa: E402
 from data import path  # noqa: E402
 
 BOX = (9.5, 46.3, 24.2, 52.0)                    # lon0, lat0, lon1, lat1: the joint run
-VIEW = (5.8, 45.6, 24.9, 55.2)                   # what the map shows
+VIEW = (5.8, 45.3, 24.9, 55.2)                   # what the map shows
 RES = 200.0
 
 

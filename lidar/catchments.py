@@ -1635,17 +1635,23 @@ def _to_arc(t):
     return t if t.shape[1] == ARC else t[:, (np.arange(ARC) * t.shape[1]) // ARC]
 
 
+def land(lat, lon):
+    """ Whether Copernicus GLO-30 has the 1° tile (land, not open ocean): its water-body mask, kept as the
+    one Copernicus layer still on disk (the heights, a surface model with the canopy, went 2026-11-27). """
+    return os.path.exists(_glo_name(lat, lon, 'WBM'))
+
+
 def world_tile(lat, lon):
     """
-    The 1° tile whose south-west corner is (lat, lon) as the engine is to read it: FABDEM (or MODEL) where
-    it has the tile, else Copernicus GLO-30 (Antarctica, north of 80°); the ocean (Copernicus's
+    The 1° tile whose south-west corner is (lat, lon) as the engine is to read it: MODEL's (GEDTM30, which has
+    every tile Copernicus GLO-30 has; where GLO-30 withholds one, GLO-90 at 3″); the ocean (Copernicus's
     water-body mask, class 1) 0, every other cell lifted by LIFT, lakes and rivers included, so
     that a canal joins what it joins. None where Copernicus has no tile (the open ocean, and
     the few land tiles it withholds: those read as no data, an edge).
     """
     import rasterio
     lon = (lon + 180) % 360 - 180
-    coarse = not os.path.exists(_glo_name(lat, lon, 'DEM'))
+    coarse = not land(lat, lon)
     if coarse and not os.path.exists(_glo90_name(lat, lon, 'DEM')):
         return None
     if coarse:
@@ -1653,10 +1659,7 @@ def world_tile(lat, lon):
     else:
         if MODEL == 'gedtm30' and not os.path.exists(model_tile(lat, lon)):
             raise FileNotFoundError(f'{model_tile(lat, lon)}: fetch it first (gedtm30.py fetch)')
-        try:
-            z = read_model(model_tile(lat, lon))
-        except rasterio.errors.RasterioIOError:
-            z = _to_arc(rasterio.open(_glo_name(lat, lon, 'DEM')).read(1))
+        z = read_model(model_tile(lat, lon))
     z = np.where(np.isfinite(z) & (z > -1000), z + LIFT, 0).astype(np.float32)
     try:
         wbm = (_from_90(rasterio.open(_glo90_name(lat, lon, 'WBM')).read(1)) if coarse

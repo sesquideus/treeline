@@ -116,8 +116,12 @@ CATCHMENTS=lidar/P10.json OUT=DIR uv run python manage.py shell < lidar/catchmen
 uv run --group lidar python -m unittest lidar/test_catchments.py
 ```
 
-`lidar/tiled.py` is the same idea on Copernicus at 1″ for whole continents (South America:
-`lidar/southamerica/README.md`).
+`catchments.py world` is the same idea on the 1″ world model for whole continents: GEDTM30 v1.2
+(OpenGeoHub, CC BY 4.0, bare earth; `lidar/gedtm30.py`), with Copernicus GLO-30's water-body masks for
+the sea (`$TREELINE_DATA/copernicus/aux`, the only Copernicus layer kept). FABDEM (non-commercial) and
+Copernicus's heights (a surface model, canopy included) are deleted; `lidar/tiled.py`, which ran South
+America on Copernicus (`lidar/southamerica/README.md`), has no tiles left to read: South America is to be
+redone on GEDTM30.
 
 Countries come from OpenStreetMap's borders (`$TREELINE_DATA/borders/*.geojson`, made by
 `lidar/osm_borders.py` from an extract or fetched by `lidar/borders.py fetch PL SK …`): a point
@@ -125,8 +129,7 @@ within 100 m of a line is in both countries. Natural Earth (a few hundred metres
 1 km) decides only where no outline is on disk, and `catchments_changeset.py` says how many tops
 that was: fetch the outlines of every country a run touches before it.
 
-Beyond the border, Copernicus GLO-30 fills in (a 30 m surface model, forest canopy included):
-anything it decides is flagged less precise. Names come from an OpenStreetMap extract (what
+Beyond the border, GEDTM30 fills in (a 30 m model): anything it decides is flagged less precise. Names come from an OpenStreetMap extract (what
 Freemap draws). `apply_lidar_changeset` is idempotent and checks each point's name before
 touching it, so a changeset can be applied locally, re-imported over, and applied on amos.
 Changesets are data, not code: they are not committed (`lidar/changesets/` ignores everything)

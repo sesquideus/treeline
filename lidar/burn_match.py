@@ -189,7 +189,7 @@ def main(run_path, peaks_path, out_path, below=BELOW, above=ABOVE, known_path=No
     # the model's highest cell near a point, to check a stated height against
     import os
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from catchments import ARC, model_tile, read_model, _glo_name, _to_arc
+    from catchments import ARC, model_tile, read_model
     import rasterio
     cache = {}
 
@@ -199,10 +199,7 @@ def main(run_path, peaks_path, out_path, below=BELOW, above=ABOVE, known_path=No
             try:
                 cache[(la0, lo0)] = read_model(model_tile(la0, lo0))
             except Exception:
-                try:
-                    cache[(la0, lo0)] = _to_arc(rasterio.open(_glo_name(la0, lo0, 'DEM')).read(1))
-                except Exception:
-                    cache[(la0, lo0)] = None
+                cache[(la0, lo0)] = None
             if len(cache) > 64:
                 cache.pop(next(iter(cache)))
         t = cache[(la0, lo0)]

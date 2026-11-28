@@ -155,8 +155,8 @@ def main():
         import glob
         import re
         todo = []
-        for f in glob.glob(os.path.join(_path('copernicus', env='TREELINE_COPERNICUS'), '*_DEM.tif')):
-            g = re.search(r'_([NS])(\d+)_00_([EW])(\d+)_00_DEM', f)
+        for f in glob.glob(os.path.join(_path('copernicus', env='TREELINE_COPERNICUS'), 'aux', '*_WBM.tif')):
+            g = re.search(r'_([NS])(\d+)_00_([EW])(\d+)_00_WBM', f)
             if g:
                 todo.append((int(g[2]) * (1 if g[1] == 'N' else -1), int(g[4]) * (1 if g[3] == 'E' else -1)))
         todo = sorted(set(todo))

@@ -803,7 +803,7 @@ class ModelTerrain(GridTerrain):
         out = []
         self.empty = []
         for la, lo in self.tiles():
-            if not os.path.exists(catchments._glo_name(la, lo, 'DEM')):
+            if not catchments.land(la, lo):
                 continue
             if not os.path.exists(self.tile_path(la, lo)):
                 out.append((lo, la, lo + 1, la + 1))
@@ -826,11 +826,11 @@ class ModelTerrain(GridTerrain):
 
 class HoleTerrain(GridTerrain):
     """
-    Copernicus GLO-30 (a surface model: forest canopy included, sharp tops shaved) over the 12"
-    blocks no lidar covers (`coverage`), for the question whether the nearest higher ground
-    could lie where no lidar is.
+    The 1″ model (GEDTM30, bare earth; `catchments.model_tile`) over the 12" blocks no lidar covers
+    (`coverage`), for the question whether the nearest higher ground could lie where no lidar is.
+    Until 2026-11-27 this read Copernicus GLO-30, a surface model (forest canopy included).
     """
-    name = 'Copernicus GLO-30'
+    name = 'GEDTM30'
 
     def __init__(self, box, coverage, cache=CACHE, tiles=16):
         super().__init__(box, cache, tiles)
@@ -838,16 +838,15 @@ class HoleTerrain(GridTerrain):
 
     def tile_path(self, lat, lon):
         import catchments
-        return catchments._glo_name(lat, lon, 'DEM')
+        return catchments.model_tile(lat, lon)
 
     def read_tile(self, lat, lon):
         import rasterio
         import catchments
         p = self.tile_path(lat, lon)
-        if not os.path.exists(p):
+        if not os.path.exists(p) or not catchments.land(lat, lon):
             return None
-        with rasterio.open(p) as d:
-            z = catchments._to_arc(d.read(1)).astype(np.float32)
+        z = catchments.read_model(p)
         z[~np.isfinite(z) | (z < -1000)] = np.nan
         # water (the sea, lakes, rivers: Copernicus's water-body mask) hides no higher ground, and
         # lidar often leaves it without data: a fishpond is no hole
