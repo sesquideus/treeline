@@ -9,6 +9,12 @@ isolation parent (the summit that ground belongs to, `nhn.Climb`), as a changese
         --burn .../west/burns.json --burn .../east/burns.json         # GEDTM30 (TREELINE_MODEL=gedtm30)
     cd lidar && uv run --project .. --group lidar python isolation_run.py lidar at DB.json OUT
     cd lidar && uv run --project .. --group lidar python isolation_run.py changeset OUT DB.json
+    cd lidar && uv run --project .. --group lidar python isolation_run.py lidar all DB.json OUT --reclimb
+
+`--reclimb`: the NHN alone, by TreeLine's definition: from the summit's stored nearest higher point, the
+climb to the nearest top of at least the cutoff (P10) that a database summit higher than it stands on;
+every summit with a nearest higher point in --box (country `all` for every country). Tops of the cutoff
+the climb passes that the database lacks are listed (`unlisted`).
 
 `model`: a 1" model (GEDTM30 with the OSM heights burned in, as the Ukrainian pipeline ran it);
 whatever lies in a tile it lacks where Copernicus has land, or beyond --box, is unknown. `lidar`:
@@ -74,10 +80,15 @@ def metres(lon0, lat0, lon1, lat1):
     return float(distances(lon0, lat0, [lon1], [lat1])[0])
 
 
+SAME_HEIGHT_M = 1.0
+
+
 def matcher(s, on_top_m, near_m):
     """
     The `match` of `nhn.Climb`: the catalogued summit standing on a top — one within `on_top_m`
-    whose own climb reaches the same top, else the nearest within `near_m` — if the database has it
+    whose own climb reaches the same top, else one there of the top's own height (within
+    SAME_HEIGHT_M: a burned OSM height lies off the stored point, a 1" cell or a 10 m one off the
+    catalogued spot), else the nearest within `near_m` — if the database has it
     higher than `s` (the invariant compares the stored altitudes); otherwise the climb goes on.
     """
     def match(lon, lat, plateau, climb):
@@ -86,6 +97,10 @@ def matcher(s, on_top_m, near_m):
             return None
         plateau = set(plateau)
         on = [c for c in cands if (climb.top_of(c['point']['lon'], c['point']['lat']) or set()) & plateau]
+        if not on:      # the top's height is the summit's own (a burned OSM height, or the lidar's)
+            zs = [climb.top_height] + ([climb.top_burn[0]] if getattr(climb, 'top_burn', None) else [])
+            on = [c for c in cands if any(abs(h - z) <= SAME_HEIGHT_M for z in zs
+                                          for h in (c['point']['alt'], c['point'].get('egm')) if h is not None)]
         if not on:
             on = sorted((c for c in cands if metres(lon, lat, c['point']['lon'], c['point']['lat']) <= near_m),
                         key=lambda c: metres(lon, lat, c['point']['lon'], c['point']['lat']))[:1]
@@ -167,6 +182,25 @@ def one(s):
     return rec
 
 
+def reclimb(s):
+    """ The NHN from the stored nearest higher point: the climb from it to the nearest top of at least the
+    cutoff (P10) the database has a summit on, higher than `s` (TreeLine's definition of the NHN). """
+    lat, lon = s['nhp']
+    rec = dict(pk=s['pk'], name=s['point']['name'], lat=s['point']['lat'], lon=s['point']['lon'],
+               alt=s['point']['alt'], nhp=[lat, lon], before=s.get('isolation_parent_pk'))
+    hit, info = G['climb'].run(lon, lat, matcher(s, G['on_top_m'], G['near_m']))
+    rec['climb'] = info['status'] if hit is None else 'ok'
+    rec['climb_tops'] = len(info['tops'])
+    # tops of at least the cutoff the climb crossed that no summit of the database stands on
+    rec['unlisted'] = [[round(t[1], 7), round(t[0], 7), round(float(t[2]), 2)]
+                       for t in (info['tops'][:-1] if hit is not None else info['tops'])]
+    if hit is not None:
+        rec['parent'] = dict(pk=hit['pk'], name=hit['point']['name'], lat=hit['point']['lat'], lon=hit['point']['lon'],
+                             alt=hit['point']['alt'])
+    rec['status'] = 'ok' if hit is not None else 'climb failed'
+    return rec
+
+
 def init(state):
     G.update(state)
     G['climb'] = Climb(G['terrain'].frame(), cutoff=G['cutoff'], size=256, max_size=G['max_window'],
@@ -177,7 +211,7 @@ def chunk_job(chunk):
     out = []
     for s in chunk:
         try:
-            out.append(one(s))
+            out.append(reclimb(s) if G.get('reclimb') else one(s))
         except Exception as e:          # one summit's failure is reported, not the run's
             import traceback
             out.append(dict(pk=s['pk'], name=s['point']['name'], lat=s['point']['lat'], lon=s['point']['lon'],
@@ -189,7 +223,7 @@ def select(db, country, skip, pks=None):
     done = set()
     for p in skip or []:
         done |= {r['pk'] for r in json.load(open(p))}
-    out = [s for s in db['summits'] if country in s['point']['countries'] and s['pk'] not in done]
+    out = [s for s in db['summits'] if (country == 'all' or country in s['point']['countries']) and s['pk'] not in done]
     if pks:
         out = [s for s in out if s['pk'] in pks]
     return out
@@ -198,23 +232,27 @@ def select(db, country, skip, pks=None):
 def run(args):
     from tqdm import tqdm
     db = json.load(open(args.db))
-    pks = set(int(x) for x in args.only.split(',')) if args.only else None
+    only = open(args.only[1:]).read() if args.only and args.only.startswith('@') else args.only
+    pks = set(int(x) for x in only.split(',')) if only else None
     todo = select(db, args.country, args.skip, pks)
+    box = [int(v) for v in args.box.split(',')]
+    if args.reclimb:            # only summits with a nearest higher point, inside the box
+        todo = [s for s in todo if s.get('nhp') and box[1] <= s['nhp'][0] < box[3] and box[0] <= s['nhp'][1] < box[2]]
     os.makedirs(args.out, exist_ok=True)
     print(f'{len(todo)} summits of {args.country}', flush=True)
-    box = [int(v) for v in args.box.split(',')]
     import terrain as tm
-    state = dict(kind=args.kind, cutoff=args.cutoff, margin=args.margin)
+    state = dict(kind=args.kind, cutoff=args.cutoff, margin=args.margin, reclimb=args.reclimb)
     if args.kind == 'model':
         state['terrain'] = tm.ModelTerrain(box, burns=args.burn)
         print(f'{len(state["terrain"].burns)} burns, {len(state["terrain"]._holes)} land tiles without heights '
               f'(of them without a single height: {", ".join(state["terrain"].empty) or "none"})', flush=True)
-        state.update(radius=args.radius or 50.0, on_top_m=150.0, near_m=60.0, max_window=args.max_window or 8192, ascent_m=200.0, noise=3.0, max_dz=60.0, own_m=300.0, own_dz=15.0)
+        state.update(radius=args.radius or 50.0, on_top_m=150.0, near_m=150.0, max_window=args.max_window or 8192, ascent_m=200.0, noise=3.0, max_dz=60.0, own_m=300.0, own_dz=15.0)
     else:
         T = tm.LidarTerrain(box=box)
         state['terrain'] = T
-        cov = tm.Coverage(T, box)
-        state['holes'] = tm.HoleTerrain(box, cov)
+        if not args.reclimb:
+            cov = tm.Coverage(T, box)
+            state['holes'] = tm.HoleTerrain(box, cov)
         state.update(radius=args.radius or 15.0, on_top_m=100.0, near_m=40.0, max_window=args.max_window or 2048, ascent_m=60.0, noise=0.0, max_dz=20.0, own_m=150.0, own_dz=15.0)
     # nearby summits together, so each worker's caches serve its chunk
     todo.sort(key=lambda s: (round(s['point']['lat'] / 0.1), s['point']['lon']))
@@ -357,13 +395,15 @@ def main():
                        help='lon0,lat0,lon1,lat1 (whole degrees): the data loaded')
         p.add_argument('--burn', action='append', help='burn_match.py outputs (model)')
         p.add_argument('--skip', action='append', help='results.json of earlier countries: their summits are done')
-        p.add_argument('--only', help='summit pks, comma-separated (spot checks)')
+        p.add_argument('--only', help='summit pks, comma-separated, or @FILE holding them')
         p.add_argument('--radius', type=float)
         p.add_argument('--cutoff', type=float, default=10.0)
         p.add_argument('--margin', type=float, default=30.0, help='m: GLO-30 this close below a summit may hide higher ground')
         p.add_argument('--jobs', type=int, default=8)
         p.add_argument('--chunk', type=int, default=40)
         p.add_argument('--max-window', type=int, help='cells a side the climb may grow its window to')
+        p.add_argument('--reclimb', action='store_true',
+                       help='only the NHN: climb from each summit\'s stored nearest higher point (country may be all)')
         p.add_argument('--merge', help='results.json to update with these summits\' outcomes (a rerun of some)')
         p.set_defaults(kind=kind)
     p = sub.add_parser('changeset')

@@ -203,6 +203,7 @@ class Climb:
             b = self.frame.burned(gy, gx)
             info['tops'].append((float(tlon[0]), float(tlat[0]), float(z[top]), b))
             plat_cells = [(gy0 + int(c) // w, gx0 + int(c) % w) for c in cells]
+            self.top_height, self.top_burn = float(z[top]), b     # for the match: the top's height, its burn
             hit = match(float(tlon[0]), float(tlat[0]), plat_cells, self)
             if hit is not None:
                 return hit, info
