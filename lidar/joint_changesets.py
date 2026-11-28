@@ -11,9 +11,14 @@ top stands on the data of a country in NEW (default: COUNTRIES). Writes DIR/chan
 DIR/review.json. Run it again after applying until it finds nothing.
 
 Heights: the run's are EGM2008. A point takes its country's datum, the defaults the user chose:
-Bpv in Slovakia and Czechia (converted through the national grids, never a ballpark), EGM2008
-elsewhere (Austria: the number as measured, its datum said). A country is the agency whose data the
-point stands on; a settled top's ground lies inside that data, so the top lies inside the country.
+Bpv in Slovakia and Czechia and on their borders (converted through the national grids, never a
+ballpark), PL-EVRF2007 on the Polish data, EGM2008 elsewhere (Austria, Germany: the number as
+measured, its datum said). A point's countries are OpenStreetMap's (`borders.py`: within 100 m of a
+line, both); its source is the agency whose data it stands on (per state in Germany).
+
+Beyond the lidar the run stands on the 1″ model (GEDTM30, not burned): a database summit there is
+left as it is (an earlier, burned 1″ run measured it), no summit is added there, and a key col
+there is written with the model as its source, noted as less precise.
 
 Never degrade (as in `catchments_db.py`, plus):
 - A summit is matched to a top at its height (EGM2008, within 1.5 m; 3 m where its datum is
@@ -62,34 +67,86 @@ NEEDLE = 10
 BIG = float(os.environ.get('BIG', 5))
 LIST_DP = float(os.environ.get('LIST_DP', 30))
 PROTECTED = {'Państwowy zasób geodezyjny i kartograficzny', 'Výskum a ochrana Malej Fatry 2017'}
-JOINT = 'Joint lidar 1 m (DMR 5.0, DMR 5G, ALS-DGM)'
+JOINT = os.environ.get('JOINT', 'Joint lidar 1 m (DMR 5.0, DMR 5G, NMT, ALS-DGM, DGM1)')
+MODEL_DATASET = 'GEDTM30 v1.2 (OpenGeoHub, CC BY 4.0)'
 AUTO = {'DMR 5.0', 'manual measurement from Freemap Slovakia', 'guess', None, 'Wikipedia',
-        'DMR 5.0 and NMT EVRF2007 (joint)', JOINT}
+        'DMR 5.0 and NMT EVRF2007 (joint)', 'Joint lidar 1 m (DMR 5.0, DMR 5G, ALS-DGM)', JOINT,
+        # computed from a terrain model by an earlier run: the joint 1 m run measures them better
+        'DMR 5G (ČÚZK)', 'ALS-DGM (BEV)', 'NMT EVRF2007 (PL)', 'NMT KRON86 (older) (PL)', MODEL_DATASET}
+auto = lambda name: name in AUTO or bool(name and re.match(r'DGM1 .* \(DE\)$', name))
 LISTS = {'Peaklist', 'FABDEM V1-2'}
 NATIVE = {'DMR 5.0'}        # measured on the native grid: the joint grid (resampled to EPSG:3035) re-measures it worse
 FLAT = 0.1                  # m: a col this close in height to the run's is the same saddle, wherever along it
 BORDER_ONLY = os.environ.get('BORDER_ONLY')      # 'sk': only what data beyond Slovakia changes
-COUNTRY = {'DMR 5.0 (SK)': 'sk', 'DMR 5G (CZ)': 'cz', 'ALS-DGM (AT)': 'at'}
-DATASET = {'sk': 'DMR 5.0', 'cz': 'DMR 5G (ČÚZK)', 'at': 'ALS-DGM (BEV)'}
-DATUM = {'sk': 'Bpv', 'cz': 'Bpv'}                 # else EGM2008
-LANG = {'sk': 'sk', 'cz': 'cs', 'at': 'de'}
+#: the run's source label: the country whose data it is (the 1″ model's: from the borders)
+COUNTRY = {'DMR 5.0 (SK)': 'sk', 'DMR 5G (CZ)': 'cz', 'ALS-DGM (AT)': 'at', 'NMT EVRF2007 (PL)': 'pl',
+           'NMT KRON86 (PL)': 'pl', 'DGM1 (DE)': 'de', 'GEDTM30': None, 'FABDEM': None}
+MODEL = {'GEDTM30', 'FABDEM'}
+DATASET = {'DMR 5.0 (SK)': 'DMR 5.0', 'DMR 5G (CZ)': 'DMR 5G (ČÚZK)', 'ALS-DGM (AT)': 'ALS-DGM (BEV)',
+           'NMT EVRF2007 (PL)': 'NMT EVRF2007 (PL)', 'NMT KRON86 (PL)': 'NMT KRON86 (older) (PL)',
+           'GEDTM30': MODEL_DATASET}
+LANG = {'sk': 'sk', 'cz': 'cs', 'at': 'de', 'pl': 'pl', 'de': 'de'}
 
 run = json.load(open(os.environ['RUN']))
 # named peaks from OpenStreetMap (`osm_peaks.py`): Slovakia's, and those beside it in $TREELINE_DATA/osm
-PEAKS = os.environ.get('PEAKS', ','.join([os.path.expanduser('~/.cache/treeline/lidar/osm/peaks.json'),
-                                          path('osm', 'peaks-cz.json'), path('osm', 'peaks-at.json')]))
-peaks = [p for f in PEAKS.split(',') if os.path.exists(f) for p in json.load(open(f)) if p['kind'] != 'saddle']
+# named peaks from OpenStreetMap (`osm_peaks.py`): the planet's by default, cut to the run's box
+PEAKS = os.environ.get('PEAKS', path('products', 'osm-planet-261116', 'peaks.json'))
+_lat = [t['top'][0] for t in run['summits']] or [0]
+_lon = [t['top'][1] for t in run['summits']] or [0]
+_box = (min(_lat) - 0.1, max(_lat) + 0.1, min(_lon) - 0.1, max(_lon) + 0.1)
+peaks = [p for f in PEAKS.split(',') if os.path.exists(f) for p in json.load(open(f)) if p['kind'] != 'saddle'
+         and _box[0] <= p['lat'] <= _box[1] and _box[2] <= p['lon'] <= _box[3]]
 to_bpv = Transformer.from_crs('EPSG:4326+3855', 'EPSG:4258+8357', always_xy=True, allow_ballpark=False)
+to_evrf = Transformer.from_crs('EPSG:4326+3855', 'EPSG:4258+9651', always_xy=True, allow_ballpark=False)
+
+# countries by OpenStreetMap's borders (a point within 100 m of a line is in both)
+import borders as _borders  # noqa: E402
+BORDERS = _borders.Borders()
 
 
-def height(lat, lon, h, country):
-    """ (altitude, datum) of an EGM2008 height `h` in `country`'s datum. """
-    if DATUM.get(country) == 'Bpv':
-        try:
+def countries_at(lat, lon, data_country):
+    """ The point's countries: the outlines that hold it, else the country whose data it stands on. """
+    inside = BORDERS.countries(lat, lon)[0]
+    return sorted(inside) if inside else ([data_country] if data_country else [])
+
+
+def height(lat, lon, h, countries, source):
+    """
+    (altitude, datum) of an EGM2008 height `h`, as the user chose (CLAUDE.md, the datums): Bpv in
+    Slovakia and Czechia and on their borders, PL-EVRF2007 on the Polish data, else EGM2008.
+    (None, None) where the national grid does not reach.
+    """
+    try:
+        if {'sk', 'cz'} & set(countries):
             return round(to_bpv.transform(lon, lat, h, errcheck=True)[2], 2), 'Bpv'
-        except ProjError:           # outside the national grids (data reaching beyond the border)
-            return None, None
+        if COUNTRY.get(source) == 'pl':
+            return round(to_evrf.transform(lon, lat, h, errcheck=True)[2], 2), 'PL-EVRF2007'
+    except ProjError:               # outside the national grids (data reaching beyond the border)
+        return None, None
     return round(h, 2), 'EGM2008'
+
+
+_de = None
+
+
+def dataset(source, lat, lon):
+    """ The database's source name for a point on `source`: per German state, by the tile under it. """
+    global _de
+    if source != 'DGM1 (DE)':
+        return DATASET[source]
+    if _de is None:
+        import joint
+        import sources as _sources
+        _de = (joint.de_tiles(), {_sources.folder(x): x for x in _sources.SOURCES if x['key'].startswith('DE-')},
+               Transformer.from_crs('EPSG:4326', 'EPSG:3035', always_xy=True))
+    cells, by_dir, to3035 = _de
+    x, y = to3035.transform(lon, lat)
+    for x0, y0, x1, y1, f in cells.get((int(x // 10000), int(y // 10000)), ()):
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            for d, src_ in by_dir.items():
+                if f.startswith(d + os.sep):
+                    return f'{src_["label"]} (DE)'
+    return 'DGM1 (DE)'
 
 
 def dist(a, b):
@@ -119,11 +176,16 @@ class Near:
 tops = run['summits']
 unconverted = 0
 for t in tops:
-    t['country'] = COUNTRY[t['source']]
-    t['alt'], t['datum'] = height(*t['top'], t['h'], t['country'])
+    t['model'] = t['source'] in MODEL
+    t['countries'] = countries_at(*t['top'], COUNTRY[t['source']])
+    t['country'] = COUNTRY[t['source']] or (t['countries'][0] if t['countries'] else None)
+    t['dataset'] = dataset(t['source'], *t['top'])
+    t['alt'], t['datum'] = height(*t['top'], t['h'], t['countries'], t['source'])
     if 'col' in t:
-        t['col_country'] = COUNTRY[t['col_source']]
-        t['col_alt'], t['col_datum'] = height(*t['col'], t['col_h'], t['col_country'])
+        t['col_countries'] = countries_at(*t['col'], COUNTRY[t['col_source']])
+        t['col_country'] = COUNTRY[t['col_source']] or (t['col_countries'][0] if t['col_countries'] else None)
+        t['col_dataset'] = dataset(t['col_source'], *t['col'])
+        t['col_alt'], t['col_datum'] = height(*t['col'], t['col_h'], t['col_countries'], t['col_source'])
         t['p'] = round(t['h'] - t['col_h'], 2)
     else:
         t['p'] = round(t['h'], 2)
@@ -152,7 +214,8 @@ def label(s):
     return f'{s.point.name or "unnamed"} #{s.pk}'
 
 
-def osm_name(at):
+def osm_peak(at):
+    """ The OSM peak within 60 m whose name no database summit within 1 km bears already. """
     p = peak_near(at, 60)
     if not (p and p.get('name')):
         return None
@@ -160,28 +223,43 @@ def osm_name(at):
     if Summit.objects.filter(point__location__dwithin=(Point(at[1], at[0], srid=4326), Dm(m=1000)),
                              point__name__iregex=r'^' + re.escape(base) + r'( \(.*\))?$').exists():
         return None
-    return p['name']
+    return p
 
 
-def fix(point, lat, lon, alt, datum, country):
-    return dict(point=point.pk, name=point.name, lat=lat, lon=lon, altitude=alt, datum=datum,
-                source=DATASET[country])
+def osm_name(at):
+    p = osm_peak(at)
+    return p['name'] if p else None
+
+
+def osm_names(p, lang):
+    """ Every name OSM gives the peak: `name` in the country's language, and each `name:xx`. """
+    out = [dict(lang=lang, name=p['name'], local=True)]
+    for lg, n in sorted((p.get('other_names') or {}).items()):
+        if n and not any(x['lang'] == lg and x['name'] == n for x in out):
+            out.append(dict(lang=lg, name=n, local=lg == lang))
+    return out
+
+
+def fix(point, lat, lon, alt, datum, src_name):
+    return dict(point=point.pk, name=point.name, lat=lat, lon=lon, altitude=alt, datum=datum, source=src_name)
 
 
 def ensure(t, why):
     k = tuple(t['top'])
     if k in new:
         return new[k]['key']
-    name = osm_name(k)
+    op = osm_peak(k)
+    name = op['name'] if op else None
     c = t['country']
     entry = dict(key=f'joint:{k[0]},{k[1]}', lat=k[0], lon=k[1], name=name,
-                 names=[dict(lang=LANG[c], name=name, local=True)] if name else [],
-                 altitude=t['alt'], datum=t['datum'], source=DATASET[c], countries=[c], prominence=t['p'],
-                 parent=None, notes=[f'Found in the joint 1 m lidar terrain ({DATASET[c]}; catchment flood), {why}.'])
+                 names=osm_names(op, LANG.get(c, 'en')) if op else [],
+                 altitude=t['alt'], datum=t['datum'], source=t['dataset'], countries=t['countries'], prominence=t['p'],
+                 parent=None, notes=[f'Found in the joint 1 m terrain ({t["dataset"]}; catchment flood), {why}.'])
     if 'col' in t:
         entry['col'] = dict(lat=t['col'][0], lon=t['col'][1], name=None, names=[], altitude=t['col_alt'],
-                            datum=t['col_datum'], source=DATASET[t['col_country']], countries=[t['col_country']],
-                            notes=[])
+                            datum=t['col_datum'], source=t['col_dataset'], countries=t['col_countries'],
+                            notes=[] if t['col_source'] not in MODEL else
+                            [f'Beyond the lidar: on {MODEL_DATASET} (about 30 m), less precise.'])
     else:
         entry['island'] = True
     new[k] = entry
@@ -208,8 +286,8 @@ def parent_ref(t):
     s = claimed[k][0] if len(claimed.get(k, [])) == 1 else db_near(k, SAME)
     if s:
         return dict(pk=s.pk, name=s.point.name)
-    if named_db(k, FAR_NAMED) or twin(pt) or ('col' in pt and dist(pt['top'], pt['col']) < NEEDLE):
-        return None
+    if pt['model'] or named_db(k, FAR_NAMED) or twin(pt) or ('col' in pt and dist(pt['top'], pt['col']) < NEEDLE):
+        return None             # no new summit beyond the lidar, nor where the database may hold it
     return dict(new=ensure(pt, 'the parent of a summit there'))
 
 
@@ -258,6 +336,9 @@ for k in twice:
 for s, t in pairs:
     if tuple(t['top']) in twice:
         continue
+    if t['model']:          # beyond the lidar: the database's (a burned 1″ run's) stays
+        review['on the 1″ model, beyond the lidar (left as it is)'].append(dict(summit=label(s), alt=s.point.altitude))
+        continue
     d = dist(pos(s), t['top'])
     dh = t['h'] - egm(s.point)
     p = s.point
@@ -271,7 +352,7 @@ for s, t in pairs:
         continue
     if t['alt'] is not None and not BORDER_ONLY and src(p) not in PROTECTED and (src(p) not in NATIVE or d > SAME) and (d > SAME or abs(t['alt'] - p.altitude) >= 0.05 or
                                     (p.altitude_datum.code if p.altitude_datum_id else None) != t['datum']):
-        points.append(fix(p, t['top'][0], t['top'][1], t['alt'], t['datum'], t['country']))
+        points.append(fix(p, t['top'][0], t['top'][1], t['alt'], t['datum'], t['dataset']))
     if t['border'] or 'col' not in t:
         continue
     kc = s.key_col.point if s.key_col else None
@@ -291,7 +372,7 @@ for s, t in pairs:
             summit=label(s), col=kc.name, col_db=kc.altitude, col_lidar=t['col_alt'], col_m=round(col_d),
             col_source=src(kc)))
         continue
-    col_fix = lambda: fix(kc, t['col'][0], t['col'][1], t['col_alt'], t['col_datum'], t['col_country'])
+    col_fix = lambda: fix(kc, t['col'][0], t['col'][1], t['col_alt'], t['col_datum'], t['col_dataset'])
     if same_col and same_parent:
         if col_update and not BORDER_ONLY:
             points.append(col_fix())
@@ -304,7 +385,7 @@ for s, t in pairs:
     if BORDER_ONLY and not crosses(s, t, kc, pr):
         review['inland: differs from the database, not from data beyond the border (not applied)'].append(what)
         continue
-    if not (psrc in AUTO or (psrc in LISTS and abs(t['p'] - (s.prominence or 0)) <= LIST_DP)):
+    if not (auto(psrc) or (psrc in LISTS and abs(t['p'] - (s.prominence or 0)) <= LIST_DP)):
         review['key col or parent set by hand, or far from a list\'s'].append(what)
         continue
     taken = Col.objects.filter(point__location__dwithin=(Point(t['col'][1], t['col'][0], srid=4326), Dm(m=SAME)),
@@ -322,7 +403,7 @@ for s, t in pairs:
         if named_col:
             review['named key col replaced, left in place'].append(dict(what, col=kc.name))
         key_col = dict(new=dict(lat=t['col'][0], lon=t['col'][1], altitude=t['col_alt'], datum=t['col_datum'],
-                                source=DATASET[t['col_country']], name=None, names=[], countries=[t['col_country']]))
+                                source=t['col_dataset'], name=None, names=[], countries=t['col_countries']))
     link = dict(summit=s.pk, summit_name=s.point.name, key_col=key_col)
     if pr is None:
         link['parent'] = None
@@ -334,7 +415,8 @@ for s, t in pairs:
     relinks.append(link)
 
 for t in sorted(tops, key=lambda t: -t['p']):
-    if t['p'] < P_MIN or t['border'] or t['country'] not in NEW or ('col' in t and dist(t['top'], t['col']) < NEEDLE):
+    if t['p'] < P_MIN or t['border'] or t['model'] or t['country'] not in NEW or \
+            ('col' in t and dist(t['top'], t['col']) < NEEDLE):
         continue
     if tuple(t['top']) in claimed or db_near(tuple(t['top']), SAME) is not None:
         continue

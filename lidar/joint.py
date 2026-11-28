@@ -1,11 +1,12 @@
 """
-Slovakia, Czechia, Poland and Austria as one terrain for the catchment engine: each country's lidar
+Slovakia, Czechia, Poland, Austria and Germany as one terrain for the catchment engine: each country's lidar
 on one grid (ETRS89-LAEA, EPSG:3035), in one height system (EGM2008), the 1″ model (GEDTM30; FABDEM
 with TREELINE_MODEL=fabdem) wherever none of them has data (beyond the four, and Polish sheets not yet
 downloaded). The model keeps the key `FABDEM` in --sources.
 
     cd lidar && uv run --project .. --group lidar python joint.py S,N,W,E OUT.json [--res 1] [--threshold 30]
-        [--jobs 12] [--tile 5000] [--line-cutoff 100] [--sources SK,CZ,PLE,PL,AT,FABDEM] [--grid DIR]
+        [--jobs 12] [--tile 5000] [--line-cutoff 100] [--sources SK,CZ,PLE,PL,AT,DE,FABDEM] [--grid DIR]
+        [--mask OUTLINE.geojson]
 
 `--grid DIR` reads the terrain `joint_grid.py` built once (with its sources) instead of deriving
 it from the sources in every tile: faster, and every cell has one value whichever tile reads it.
@@ -21,6 +22,9 @@ Each top says whether the data settles it: `border` true if its ground reached t
 data before its key col (beyond the edge a higher col may turn up), and `parent_proven` if its
 parent cannot change either, whatever data is added (`catchments.walk_settled`).
 
+`--mask` floods only the tiles of the box that touch an outline (the countries and a band around them,
+say): the others are no data, and a top whose ground reaches them is `border`, as at the box's edge.
+
 `--sources` reads only those (all by default). Without FABDEM, everything the others lack is no
 data, and a top whose ground reaches it stays open (`border`), as at the window's edge.
 
@@ -32,6 +36,8 @@ Sources, the first with data wins a cell:
             1 m in 10 km tiles (EPSG:2180)
   Austria   BEV ALS-DGM, 1 m, 50 km tiles in EPSG:3035 (edition 2025-09-15, CC BY 4.0), EVRF2000
             Austria heights (EPSG:9274); from `ALS_AT/download.sh`
+  Germany   the states' DGM1, 1 m tiles in UTM 32N/33N, DHHN2016 (EPSG:7837), int cm in intcm/DE/<state>,
+            found through their tile indexes (`tileindex.py`); Thuringia not yet downloaded
   GEDTM30   1″ (about 30 m), EGM2008, bilinear: what a top resting on it reports is flagged
 
 The lidar is resampled by its nearest cell, so a summit keeps its height. Each country's heights are
@@ -63,13 +69,14 @@ AT = path('intcm', 'AT', env='TREELINE_ALS_AT')
 #: each source's height system, as PROJ knows it (heights relative to these become EGM2008)
 HEIGHTS = {'SK': 'EPSG:4937', 'CZ': 'EPSG:4258+8357', 'PL': 'EPSG:4258+9650',   # PL: Baltic 1986 (KRON86)
            'PLE': 'EPSG:4258+9651',                                               # PLE: EVRF2007-PL
-           'AT': 'EPSG:4258+9274'}                                                # AT: EVRF2000 Austria
+           'AT': 'EPSG:4258+9274',                                                # AT: EVRF2000 Austria
+           'DE': 'EPSG:4258+7837'}                                                # DE: DHHN2016
 #: code 4 is the 1″ model beyond the lidar (its key stays 'FABDEM' in --sources and ORDER, whichever model it is)
 MODEL_LABEL = 'GEDTM30' if MODEL == 'gedtm30' else 'FABDEM'
 NAMES = {0: 'no data', 1: 'DMR 5.0 (SK)', 2: 'DMR 5G (CZ)', 3: 'NMT KRON86 (PL)', 4: MODEL_LABEL, 5: 'NMT EVRF2007 (PL)',
-         6: 'ALS-DGM (AT)'}
+         6: 'ALS-DGM (AT)', 7: 'DGM1 (DE)'}
 AT_TILE = 50000
-ALL_SOURCES = ('SK', 'CZ', 'PLE', 'PL', 'AT', 'FABDEM')
+ALL_SOURCES = ('SK', 'CZ', 'PLE', 'PL', 'AT', 'DE', 'FABDEM')
 SOURCES = set(ALL_SOURCES)      # what the reader uses (set by main before the workers fork)
 #: islands of data smaller than this (cells) are dropped: slivers at the edge of a source's data,
 #: which without FABDEM around them would each be a top of its own. A window is read this many
@@ -110,6 +117,31 @@ def evrf_sheets():
             for nk in range(int(n0 // 10000), int(n1 // 10000) + 1):
                 cells.setdefault((ek, nk), []).append((rank, (e0, n0, e1, n1, path)))
     return {k: [x for _, x in sorted(v)] for k, v in cells.items()}
+
+
+def de_tiles():
+    """ Germany's state DGM1s (every `DE-*` source with a tile index, `tileindex.py`): each file's
+    extent in EPSG:3035 from its index rows, bucketed by 10 km cell: {(xk, yk): [(x0, y0, x1, y1, path)]}. """
+    import sqlite3
+    import sources as _sources
+    import tileindex
+    cells = {}
+    for s in _sources.SOURCES:
+        if not s['key'].startswith('DE-') or not os.path.exists(tileindex.db_path(s['key'])):
+            continue
+        root = _sources.folder(s)
+        con = sqlite3.connect(tileindex.db_path(s['key']))
+        q = ('SELECT f.path, MIN(t.x0), MIN(t.y0), MAX(t.x1), MAX(t.y1) FROM files f JOIN rows r ON r.file_id = f.id '
+             'JOIN rows_3035 t ON t.id = r.id WHERE r.n_valid > 0 GROUP BY f.id ORDER BY f.path')
+        for p, x0, y0, x1, y1 in con.execute(q):
+            f = (x0, y0, x1, y1, os.path.join(root, p))
+            for xk in range(int(x0 // 10000), int(x1 // 10000) + 1):
+                for yk in range(int(y0 // 10000), int(y1 // 10000) + 1):
+                    cells.setdefault((xk, yk), []).append(f)
+        con.close()
+    return cells
+
+
 _STATE = {}
 
 
@@ -136,7 +168,7 @@ def _state():
             to_pl=Transformer.from_crs(CRS, 'EPSG:2180', always_xy=True),
             egm={k: Transformer.from_crs(v, 'EPSG:4326+3855', always_xy=True, allow_ballpark=False)
                  for k, v in HEIGHTS.items()},
-            evrf=evrf_sheets())
+            evrf=evrf_sheets(), de=de_tiles())
     return _STATE[pid]
 
 
@@ -168,18 +200,39 @@ def _warp(src_ds, dst, dst_transform, resampling, nodata=None):
     """ `src_ds` resampled onto the window `dst` (shape) of the target grid, in metres; NaN where it
     has nothing. `nodata` is the float originals' no-data value where their file does not declare
     it; an integer copy (`compact.py`) declares its own and carries its unit as the GDAL scale. """
+    tmp = np.full(dst.shape, np.nan, np.float32)
+    _warp_into(src_ds, tmp, dst_transform, resampling, nodata)
+    return tmp
+
+
+def _warp_into(src_ds, part, dst_transform, resampling, nodata=None):
+    """ `src_ds` resampled into the cells of `part` (a window of the target grid, `dst_transform`)
+    that are still NaN, in place. Only the part of the window the file covers is warped (its extent
+    in the target CRS, two cells wider): a window over 1 km tiles opens dozens of files, and warping
+    each onto the whole window cost more than the flood. """
     import rasterio
-    from rasterio.warp import reproject
+    from rasterio.transform import Affine
+    from rasterio.warp import reproject, transform_bounds
     scaled = np.issubdtype(np.dtype(src_ds.dtypes[0]), np.integer)
     if scaled:
         nodata = src_ds.nodata
-    tmp = np.full(dst.shape, np.nan, np.float32)
-    reproject(source=rasterio.band(src_ds, 1), destination=tmp, src_transform=src_ds.transform,
+    h, w = part.shape
+    res, x0, y0 = dst_transform.a, dst_transform.c, dst_transform.f
+    l, b, r, t = transform_bounds(src_ds.crs, CRS, *src_ds.bounds, densify_pts=21)
+    c0, c1 = max(0, int(math.floor((l - x0) / res)) - 2), min(w, int(math.ceil((r - x0) / res)) + 2)
+    r0, r1 = max(0, int(math.floor((y0 - t) / res)) - 2), min(h, int(math.ceil((y0 - b) / res)) + 2)
+    if c0 >= c1 or r0 >= r1:
+        return
+    sub = np.full((r1 - r0, c1 - c0), np.nan, np.float32)
+    reproject(source=rasterio.band(src_ds, 1), destination=sub, src_transform=src_ds.transform,
               src_crs=src_ds.crs, src_nodata=nodata if nodata is not None else src_ds.nodata,
-              dst_transform=dst_transform, dst_crs=CRS, dst_nodata=np.nan, resampling=resampling)
+              dst_transform=Affine(res, 0, x0 + c0 * res, 0, -res, y0 - r0 * res), dst_crs=CRS,
+              dst_nodata=np.nan, resampling=resampling)
     if scaled:
-        tmp = tmp * np.float32(src_ds.scales[0]) + np.float32(src_ds.offsets[0])
-    return tmp
+        sub = sub * np.float32(src_ds.scales[0]) + np.float32(src_ds.offsets[0])
+    view = part[r0:r1, c0:c1]
+    hole = np.isnan(view)
+    view[hole] = sub[hole]
 
 
 def drop_islands(z, size=None):
@@ -201,7 +254,7 @@ def drop_islands(z, size=None):
 
 #: the reader's order: the first source with data wins a cell (code, name, resampling)
 ORDER = ((1, 'SK', 'nearest'), (2, 'CZ', 'nearest'), (5, 'PLE', 'nearest'), (3, 'PL', 'nearest'),
-         (6, 'AT', 'nearest'), (4, 'FABDEM', 'bilinear'))
+         (6, 'AT', 'nearest'), (7, 'DE', 'nearest'), (4, 'FABDEM', 'bilinear'))
 
 
 def files(st, source, bounds):
@@ -252,6 +305,16 @@ def files(st, source, bounds):
                 f = os.path.join(AT, at_name(ek, nk))
                 if os.path.exists(f):
                     out.append((f, None))
+    elif source == 'DE' and st['de']:
+        # the German states' tiles (1 or 2 km, UTM 32N or 33N), found by their extent in EPSG:3035
+        seen = set()
+        for xk in range(int(bounds[0] // 10000), int(bounds[2] // 10000) + 1):
+            for yk in range(int(bounds[1] // 10000), int(bounds[3] // 10000) + 1):
+                for x0, y0, x1, y1, f in st['de'].get((xk, yk), ()):
+                    if f in seen or x1 < bounds[0] or x0 > bounds[2] or y1 < bounds[1] or y0 > bounds[3]:
+                        continue
+                    seen.add(f)
+                    out.append((f, None))
     elif source == 'FABDEM':
         # the 1″ model's 1° tiles (GEDTM30 in int cm, or FABDEM in 10° zips); a degree of sea has none
         # (the reader skips what fails to open)
@@ -300,15 +363,14 @@ def reader(x0, y0, res):
             for f, nodata in fs:
                 try:
                     if f == SK:                 # the one big raster, kept open per process
-                        t = _warp(st['sk'], part, tr, getattr(Resampling, resampling), nodata=nodata)
+                        _warp_into(st['sk'], part, tr, getattr(Resampling, resampling), nodata=nodata)
                     else:
                         with rasterio.open(f) as d:
-                            t = _warp(d, part, tr, getattr(Resampling, resampling), nodata=nodata)
+                            _warp_into(d, part, tr, getattr(Resampling, resampling), nodata=nodata)
                 except Exception:
                     if source == 'FABDEM':      # a degree with no tile: the sea
                         continue
                     raise
-                part = np.where(np.isnan(part), t, part)
             fill(part, code, None if source == 'FABDEM' else source)
         drop_islands(z)
         z = z[ISLAND:-ISLAND, ISLAND:-ISLAND]
@@ -327,7 +389,7 @@ def reader(x0, y0, res):
 def sources_at(xs, ys):
     """
     Which source each point of the target grid (xs, ys: cell centres) takes its height from, as
-    the reader decides it: the first of Slovakia, Czechia, Poland, Austria with data there, else FABDEM (0: no data,
+    the reader decides it: the first of Slovakia, Czechia, Poland, Austria, Germany with data there, else FABDEM (0: no data,
     when FABDEM is not read). Only the sources in SOURCES count.
     One batch per source: sampled at the points, not read again window by window.
     """
@@ -389,6 +451,18 @@ def sources_at(xs, ys):
                 if h:
                     out[i] = code
                     todo[i] = False
+    if todo.any() and 'DE' in SOURCES:
+        cells = de_tiles()
+        for i in np.flatnonzero(todo):
+            for x0, y0, x1, y1, f in cells.get((int(xs[i] // 10000), int(ys[i] // 10000)), ()):
+                if x0 <= xs[i] <= x1 and y0 <= ys[i] <= y1:
+                    with rasterio.open(f) as d:
+                        px, py = Transformer.from_crs(CRS, d.crs, always_xy=True).transform(xs[i], ys[i])
+                        v = heights(d, next(d.sample([(px, py)], masked=False)))
+                    if ok(v, None)[0]:
+                        out[i] = 7
+                        todo[i] = False
+                        break
     return out
 
 
@@ -426,7 +500,7 @@ def fingerprinter(x0, y0, res):
     def fingerprint(a, b, c, e):
         if not st:                  # what `files` needs, without opening a raster in this process
             from pyproj import Transformer
-            st.update(sk_bounds=_sk_bounds(), evrf=evrf_sheets(),
+            st.update(sk_bounds=_sk_bounds(), evrf=evrf_sheets(), de=de_tiles(),
                       to_ll=Transformer.from_crs(CRS, 'EPSG:4326', always_xy=True),
                       to_cz=Transformer.from_crs(CRS, 'EPSG:3045', always_xy=True),
                       to_pl=Transformer.from_crs(CRS, 'EPSG:2180', always_xy=True))
@@ -490,6 +564,7 @@ def main():
     ap.add_argument('--tile', type=int, default=5000)
     ap.add_argument('--line-cutoff', type=float, default=100.0)
     ap.add_argument('--sources', default=','.join(ALL_SOURCES), help='which to read, comma-separated')
+    ap.add_argument('--mask', help='GeoJSON outline (lon/lat): flood only the tiles of the box that touch it')
     ap.add_argument('--grid', help='read the terrain built by joint_grid.py in this folder (its sources)')
     ap.add_argument('--store', default=STORE, help=f'where the blocks are kept (default {STORE})')
     a = ap.parse_args()
@@ -515,6 +590,21 @@ def main():
     r0, c0 = round((y0 - by0) / a.res), round((bx0 - x0) / a.res)
     tiles = [(i, j) for i in range(r0 // a.tile, (r0 + bH - 1) // a.tile + 1)
              for j in range(c0 // a.tile, (c0 + bW - 1) // a.tile + 1)]
+    if a.mask:
+        # only the tiles that touch the outline: the rest are no data, as beyond the box
+        import shapely
+        from shapely.geometry import box as sbox, shape
+        from pyproj import Transformer
+        g = json.load(open(a.mask))
+        geom = shapely.union_all([shape(f['geometry']) for f in g['features']] if 'features' in g else [shape(g)])
+        to = Transformer.from_crs('EPSG:4326', CRS, always_xy=True)
+        geom = shapely.transform(geom, lambda c: np.column_stack(to.transform(c[:, 0], c[:, 1])))
+        shapely.prepare(geom)
+        side = a.tile * a.res
+        n = len(tiles)
+        tiles = [(i, j) for i, j in tiles
+                 if geom.intersects(sbox(x0 + j * side, y0 - (i + 1) * side, x0 + (j + 1) * side, y0 - i * side))]
+        print(f'{len(tiles)} of the box\'s {n} tiles touch {a.mask}', flush=True)
     print(f'{len(tiles)} tiles of {a.tile} × {a.tile} cells of {a.res:g} m in {CRS}, {a.jobs} workers, '
           f'blocks kept in {a.store}', flush=True)
     t0 = time.time()

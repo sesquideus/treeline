@@ -79,8 +79,8 @@ All the data sits under one root, `TREELINE_DATA` (default `/mnt/data/treeline`)
 builds every path from it, so moving the data means setting that variable, not editing tools (a
 source's own variable, e.g. `TREELINE_DMR5`, still overrides its one path). The integer-cm copies
 are in `intcm/<country>/`, apart from the originals: `SK/dmr5_etrs89.tif` (46 GB), `CZ/`, `AT/`,
-`PL/EVRF/` (sheets + index.json) and `PL/KRON86/tiles/`, which `joint.py` reads; `DE/<state>/`,
-`CH/`, `IT/<region>/`, `SI/`, which it does not read yet. Each downloaded country keeps its
+`PL/EVRF/` (sheets + index.json), `PL/KRON86/tiles/` and `DE/<state>/` (found through the tile
+indexes), which `joint.py` reads; `CH/`, `IT/<region>/`, `SI/`, which it does not read yet. Each downloaded country keeps its
 downloader beside its tiles. Readers take heights through `catchments.heights()`, which applies
 the scale; the older tools that read raw values (`prominence.py` and what imports its `SOURCE`)
 read `intcm/SK/dmr5_etrs89_m.vrt`, the Slovak copy as float metres. `lidar/coverage_map.py` maps
