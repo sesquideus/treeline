@@ -137,7 +137,7 @@ def build_comparison_features(s1, s2):
 
     cols = [summit.key_col for summit in (*mine, *theirs)
             if summit.key_col and summit.key_col.point]
-    lowest = min(cols, key=lambda col: col.point.altitude, default=None)
+    lowest = min(cols, key=lambda col: col.point.height, default=None)
 
     for chain in (mine, theirs):
         for summit in chain[1:]:

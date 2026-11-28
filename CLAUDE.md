@@ -42,8 +42,12 @@ the second, it gets as far as `CREATE EXTENSION postgis` and stops at "must be s
 Every `NamedPoint.altitude` is stored as its source gave it, in `altitude_datum` (a
 `core.VerticalDatum`: Bpv, PL-EVRF2007, EGM2008, ETRS89-h, …; null = unknown).
 `altitude_egm2008` is that altitude converted to EGM2008, the canonical system, by
-`core/functions/heights.py` on every save. Prominence and the other metrics still use the
-raw `altitude`. The conversion needs PROJ grids that pyproj does not ship. Fetch them once
+`core/functions/heights.py` on every save. Every metric and invariant (prominence, dominance,
+isolation, slope, horizon, the key-col/parent/mouth checks, the map's declutter) compares
+`NamedPoint.height` instead: a column the database generates as `COALESCE(altitude_egm2008,
+altitude)`, so EGM2008 wherever it converts and the altitude as given where its datum is unknown.
+Pages show `altitude` with its datum. Use `point__height` / `point.height` in new metric code,
+never `altitude`. The conversion needs PROJ grids that pyproj does not ship. Fetch them once
 per machine (the desktop and amos), then fill the column:
 
 ```bash

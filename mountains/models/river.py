@@ -205,15 +205,19 @@ class River(GeoModel):
 
     objects = RiverQuerySet.as_manager()
 
+    #: m a mouth may lie below its parent's, in EGM2008: junctions at sea level are given as 0 m in
+    #: whichever datum their source used, and those zeros lie up to a few decimetres apart in EGM2008
+    MOUTH_TOLERANCE = 0.5
+
     def _check_mouth_altitude(self):
         if not (self.parent and self.mouth and self.parent.mouth):
             return
-        if self.mouth.altitude < self.parent.mouth.altitude:
+        if self.mouth.height < self.parent.mouth.height - self.MOUTH_TOLERANCE:
             raise ValidationError({
                 'mouth': (
-                    f'{self.name()} mouth ({self.mouth.altitude:.1f} m) '
+                    f'{self.name()} mouth ({self.mouth.height:.1f} m) '
                     f'must not be lower than the mouth of its parent '
-                    f'{self.parent.name()} ({self.parent.mouth.altitude:.1f} m).'
+                    f'{self.parent.name()} ({self.parent.mouth.height:.1f} m).'
                 )
             })
 

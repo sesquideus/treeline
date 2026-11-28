@@ -262,3 +262,33 @@ class SummitAltitudesTests(TestCase):
         self.assertIn('1000.0 m', altitudes)
         self.assertIn('Bpv', altitudes)
         self.assertIn('1000.04 m EGM2008', altitudes)
+
+
+class MetricHeightTests(GridsMixin, TestCase):
+    """ Every metric compares `NamedPoint.height`: EGM2008, one surface across the borders. """
+
+    def test_height_is_egm2008_where_it_converts(self):
+        point = make_point('Gerlachovský štít', GERLACH[2], GERLACH[1], GERLACH[0])
+        point.altitude_datum = VerticalDatum.objects.get(code='Bpv')
+        point.save()
+        self.assertEqual(point.height, point.altitude_egm2008)
+        self.assertNotEqual(point.height, point.altitude)
+        self.assertEqual(NamedPoint.objects.get(pk=point.pk).height, point.altitude_egm2008)
+
+    def test_height_is_the_altitude_where_the_datum_is_unknown(self):
+        point = make_point('Mont Blanc', MONT_BLANC[2], MONT_BLANC[1], MONT_BLANC[0])
+        self.assertIsNone(point.altitude_egm2008)
+        self.assertEqual(NamedPoint.objects.get(pk=point.pk).height, MONT_BLANC[2])
+
+    def test_prominence_is_the_drop_in_egm2008(self):
+        bpv = VerticalDatum.objects.get(code='Bpv')
+        col = make_col(None, 2000.0, 49.17, 20.13)
+        summit = make_summit('Gerlachovský štít', GERLACH[2], GERLACH[1], GERLACH[0], key_col=col)
+        for p in (col.point, summit.point):
+            p.altitude_datum = bpv
+            p.save()
+        expected = summit.point.altitude_egm2008 - col.point.altitude_egm2008
+        from mountains.models import Summit
+        self.assertAlmostEqual(Summit.objects.with_prominence().get(pk=summit.pk).prominence, expected)
+        summit.refresh_from_db()
+        self.assertAlmostEqual(summit.compute_prominence(), expected)

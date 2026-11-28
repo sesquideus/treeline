@@ -385,10 +385,11 @@ class Command(BaseCommand):
             self.counts['skipped'] += 1
             return
         own_col = Col.objects.create(point=self.point(dict(sp['col'], name=None, names=[]), 'the new col'))
-        if t['altitude'] <= old.point.altitude:
+        top_point = self.point(dict(t, name=None, names=[]), 'the new top')
+        if top_point.height <= old.point.height:
             # The other top is no higher than the summit as the DB has it (a tie, within the
-            # lidar's reach): the summit stays as it is, and the other top hangs off it.
-            top = Summit(point=self.point(dict(t, name=None, names=[]), 'the new top'), key_col=own_col,
+            # lidar's reach; heights compared in EGM2008): the summit stays, the other top hangs off it.
+            top = Summit(point=top_point, key_col=own_col,
                          prominence_parent=old, prominence_source=self.lidar)
             top.full_clean()
             top.save()
@@ -398,7 +399,7 @@ class Command(BaseCommand):
             return
         key_col, parent, source = old.key_col, old.prominence_parent, old.prominence_source
         Summit.objects.filter(pk=old.pk).update(key_col=own_col, prominence_parent=None, prominence_source=None)
-        top = Summit(point=self.point(dict(t, name=None, names=[]), 'the new top'), key_col=key_col,
+        top = Summit(point=top_point, key_col=key_col,
                      prominence_parent=parent, prominence_source=(source or self.lidar) if parent else None)
         top.full_clean()
         top.save()
@@ -883,7 +884,7 @@ class Command(BaseCommand):
             self.stdout.write(f'  ! the higher top of {lower.point} not found unnamed: skipped')
             self.counts['skipped'] += 1
             return
-        if higher.point.altitude <= lower.point.altitude:
+        if higher.point.height <= lower.point.height:
             self.stdout.write(f'  ! {higher.point} is not higher than {lower.point}: skipped')
             self.counts['skipped'] += 1
             return

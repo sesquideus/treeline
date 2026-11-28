@@ -128,7 +128,8 @@ class SplitTests(TestCase):
         self.assertIsNone(top.point.name)
         self.assertEqual(top.key_col.point.name, 'Budnárka')
         self.assertEqual(top.prominence_parent, self.grand)
-        self.assertAlmostEqual(self.old.compute_prominence(), 1429.45 - 1384.64)
+        # in EGM2008, as every metric (the altitudes given were Bpv)
+        self.assertAlmostEqual(self.old.compute_prominence(), self.old.point.height - self.old.key_col.point.height)
         self.child.refresh_from_db()
         self.assertEqual(self.child.prominence_parent, top)      # P 61 > 44.8: no longer under Panská hoľa
 
@@ -197,7 +198,8 @@ class TieAndMoveTests(TestCase):
         self.kycera.refresh_from_db()
         self.assertEqual(self.kycera.prominence_parent, self.parent)     # untouched
         other = Summit.objects.get(prominence_parent=self.kycera)
-        self.assertAlmostEqual(other.compute_prominence(), 805.97 - 802.2)
+        self.assertAlmostEqual(other.compute_prominence(), other.point.height - other.key_col.point.height)
+        self.assertAlmostEqual(other.compute_prominence(), 805.97 - 802.2, delta=0.01)
 
     def test_a_move_without_an_altitude_keeps_the_height_and_its_source(self):
         point = self.kycera.point
@@ -442,7 +444,7 @@ class TwinSwapTests(TestCase):
         self.twin.refresh_from_db(), self.named.refresh_from_db()
         self.assertEqual((self.twin.key_col, self.twin.prominence_parent), (self.col, self.grand))
         self.assertEqual(self.named.prominence_parent, self.twin)
-        self.assertAlmostEqual(self.named.compute_prominence(), 805.96 - 802.16)
+        self.assertAlmostEqual(self.named.compute_prominence(), self.named.point.height - self.named.key_col.point.height)
 
 
 class MergeTests(TestCase):

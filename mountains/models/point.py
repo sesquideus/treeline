@@ -4,6 +4,7 @@ import math
 from django.db.models import Prefetch
 from django.utils.safestring import mark_safe
 from django.contrib.gis.db import models
+from django.db.models.functions import Coalesce
 from django.urls import reverse
 
 from cairn.models import AdminModel
@@ -62,6 +63,11 @@ class NamedPoint(AdminModel):
     altitude_egm2008 = models.FloatField(null=True, blank=True, editable=False,
                                          help_text='`altitude` converted to EGM2008; '
                                                    'computed on save')
+    # The height every metric uses (prominence, isolation, slope, horizon, the invariants): EGM2008,
+    # one surface across every border; the altitude as given where it cannot be converted (no
+    # datum, or no grid). Computed by the database, so no write can leave it stale.
+    height = models.GeneratedField(expression=Coalesce('altitude_egm2008', 'altitude'),
+                                   output_field=models.FloatField(), db_persist=True, db_index=True)
 
     countries = models.ManyToManyField(Country)
     source = models.ForeignKey('Source', null=True, blank=True, on_delete=models.SET_NULL)
@@ -204,7 +210,7 @@ class NamedPoint(AdminModel):
             (self.location.y, self.location.x),
             (other.location.y, other.location.x),
         ).m
-        dh = other.altitude - self.altitude
+        dh = other.height - self.height
         return dh / dist
 
     def angle_to(self, other, refraction=0.0):
@@ -215,7 +221,7 @@ class NamedPoint(AdminModel):
         ).m
         beta = dist / r
         return math.atan(
-            ((r + other.altitude) * math.cos(beta) - (r + self.altitude)) / ((r + other.altitude) * math.sin(beta))
+            ((r + other.height) * math.cos(beta) - (r + self.height)) / ((r + other.height) * math.sin(beta))
         )
 
 

@@ -89,7 +89,7 @@ INSERT = f'''
 def zooms():
     """{summit pk: (z, {mode: vz})} for every summit with a position."""
     rows = list(Summit.objects.filter(point__location__isnull=False).values_list(
-        'pk', 'point__location', 'point__altitude', 'key_col__point__altitude', 'island_high_point',
+        'pk', 'point__location', 'point__height', 'key_col__point__height', 'island_high_point',
         *MAP_MODES.values()))
     z = first_zooms(
         (pk, location.x, location.y,

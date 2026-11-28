@@ -67,7 +67,7 @@ def clamp_lat(box, limit=85.0511):
 def highest_altitude():
     """The altitude of the highest summit there is: its marker says nothing is higher."""
     return cached_json('mountains:highest-summit',
-                       lambda: Summit.objects.aggregate(h=Max('point__altitude'))['h'])
+                       lambda: Summit.objects.aggregate(h=Max('point__height'))['h'])
 
 
 def summit_collection(pks):

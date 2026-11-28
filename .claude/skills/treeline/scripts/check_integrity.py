@@ -53,9 +53,9 @@ def prominence(summit):
     if summit.point is None:
         return None
     if summit.island_high_point:
-        return summit.point.altitude
+        return summit.point.height
     if summit.key_col and summit.key_col.point:
-        return summit.point.altitude - summit.key_col.point.altitude
+        return summit.point.height - summit.key_col.point.height
     return None
 
 
@@ -67,7 +67,7 @@ for s in summits:
         continue
     if s.point.location is None:
         err('no-location', s, 'point has no location')
-    if s.point.altitude is None:
+    if s.point.height is None:
         err('no-altitude', s, 'point has no altitude')
 
 for c in Col.objects.select_related('point'):
@@ -79,25 +79,25 @@ for c in Col.objects.select_related('point'):
 # --- prominence -------------------------------------------------------------
 
 for s in summits:
-    if s.point is None or s.point.altitude is None:
+    if s.point is None or s.point.height is None:
         continue
 
     if s.island_high_point and s.key_col_id is not None:
         err('island-with-col', s,
             f'{label(s)} is an island high point but also has key col {s.key_col}')
 
-    if s.key_col and s.key_col.point and s.key_col.point.altitude is not None:
-        if s.key_col.point.altitude >= s.point.altitude:
+    if s.key_col and s.key_col.point and s.key_col.point.height is not None:
+        if s.key_col.point.height >= s.point.height:
             err('col-not-lower', s,
-                f'{label(s)} ({s.point.altitude:.0f} m) has key col '
-                f'{s.key_col} at {s.key_col.point.altitude:.0f} m — must be lower')
+                f'{label(s)} ({s.point.height:.0f} m) has key col '
+                f'{s.key_col} at {s.key_col.point.height:.0f} m — must be lower')
 
     p = s.prominence_parent
-    if p is not None and p.point is not None and p.point.altitude is not None:
-        if p.point.altitude <= s.point.altitude:
+    if p is not None and p.point is not None and p.point.height is not None:
+        if p.point.height <= s.point.height:
             err('parent-not-higher', s,
-                f'{label(s)} ({s.point.altitude:.0f} m) has prominence parent '
-                f'{label(p)} ({p.point.altitude:.0f} m) — must be higher')
+                f'{label(s)} ({s.point.height:.0f} m) has prominence parent '
+                f'{label(p)} ({p.point.height:.0f} m) — must be higher')
         mine, theirs = prominence(s), prominence(p)
         if mine is not None and theirs is not None and theirs <= mine:
             err('parent-not-more-prominent', s,
@@ -120,10 +120,10 @@ for s in summits:
     p = s.line_parent
     if p is None or s.point is None or p.point is None:
         continue
-    if s.point.altitude is not None and p.point.altitude is not None and p.point.altitude <= s.point.altitude:
+    if s.point.height is not None and p.point.height is not None and p.point.height <= s.point.height:
         err('line-parent-not-higher', s,
-            f'{label(s)} ({s.point.altitude:.0f} m) has line parent '
-            f'{label(p)} ({p.point.altitude:.0f} m) — must be higher')
+            f'{label(s)} ({s.point.height:.0f} m) has line parent '
+            f'{label(p)} ({p.point.height:.0f} m) — must be higher')
     # Worked out among summits of at least the cutoff: one that has fallen below it since
     # (re-measured, its key col moved) was never a candidate, and the link is stale.
     theirs = prominence(p)
@@ -171,11 +171,11 @@ for s in summits:
              f'{label(s)} has a nearest_higher_point but no isolation parent')
 
     ip = s.isolation_parent
-    if ip is not None and ip.point is not None and ip.point.altitude is not None:
-        if ip.point.altitude <= s.point.altitude:
+    if ip is not None and ip.point is not None and ip.point.height is not None:
+        if ip.point.height <= s.point.height:
             err('isolation-parent-not-higher', s,
-                f'{label(s)} ({s.point.altitude:.0f} m) has isolation parent '
-                f'{label(ip)} ({ip.point.altitude:.0f} m) — must be higher')
+                f'{label(s)} ({s.point.height:.0f} m) has isolation parent '
+                f'{label(ip)} ({ip.point.height:.0f} m) — must be higher')
 
     if has_nhp and ip is not None and ip.point and ip.point.location:
         to_nhp = distance(
@@ -217,8 +217,8 @@ for s in summits:
         err('bad-coordinates', s, f'{label(s)} at lat={lat} lon={lon}')
     elif abs(lat) < 0.001 and abs(lon) < 0.001:
         err('null-island', s, f'{label(s)} sits at 0°/0° — coordinates never entered?')
-    if s.point.altitude is not None and not (-500 < s.point.altitude < 9000):
-        warn('implausible-altitude', s, f'{label(s)} altitude {s.point.altitude} m')
+    if s.point.height is not None and not (-500 < s.point.height < 9000):
+        warn('implausible-altitude', s, f'{label(s)} altitude {s.point.height} m')
 
 # A summit and its key col at the same spot means one of them is misplaced. Rock towers
 # in the High Tatras genuinely have their notch 15–50 m away, so the threshold is tight.
@@ -245,10 +245,10 @@ if no_hydrology:
 for r in River.objects.select_related('source', 'mouth', 'parent__source',
                                       'parent__mouth'):
     if r.parent and r.mouth and r.parent.mouth:
-        if r.mouth.altitude < r.parent.mouth.altitude:
+        if r.mouth.height < r.parent.mouth.height - River.MOUTH_TOLERANCE:
             err('river-mouth-below-parent', r,
-                f'{r.name()} mouth {r.mouth.altitude:.0f} m is below the mouth of its '
-                f'parent {r.parent.name()} ({r.parent.mouth.altitude:.0f} m)')
+                f'{r.name()} mouth {r.mouth.height:.0f} m is below the mouth of its '
+                f'parent {r.parent.name()} ({r.parent.mouth.height:.0f} m)')
     if r.parent_id == r.pk:
         err('river-self-parent', r, f'{r.name()} is its own parent')
 
@@ -313,7 +313,7 @@ for river_ in River.objects.select_related('source', 'watershed_high_point'):
     high = river_.watershed_high_point
     if high is None or river_.source is None:
         continue
-    if high.altitude < river_.source.altitude:
+    if high.height < river_.source.height:
         err('watershed-high-point-below-source', river_,
             f'{river_.name()} rises at {river_.source.altitude:.1f} m but its watershed '
             f'high point {high.display_name()} is {high.altitude:.1f} m')

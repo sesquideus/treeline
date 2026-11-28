@@ -25,9 +25,9 @@ def prominence_expression():
     resolving one against two queries is asking for trouble.
     """
     return Case(
-        When(island_high_point=True, then=F('point__altitude')),
+        When(island_high_point=True, then=F('point__height')),
         default=ExpressionWrapper(
-            F('point__altitude') - F('key_col__point__altitude'),
+            F('point__height') - F('key_col__point__height'),
             output_field=FloatField()
         )
     )
@@ -35,8 +35,8 @@ def prominence_expression():
 
 #: What `summit_skeleton_feature()` is built from, in this order.
 SUMMIT_SKELETON_FIELDS = (
-    'pk', 'point__location', 'point__name', 'point__altitude',
-    'key_col__point__altitude', 'island_high_point',
+    'pk', 'point__location', 'point__name', 'point__height',
+    'key_col__point__height', 'island_high_point',
     'prominence_parent_id', 'isolation_parent_id', 'slope_parent_id',
     'horizon_parent_id', 'key_col_id', 'nearest_higher_point',
     'slope_computed', 'horizon_computed', 'line_parent_id',
@@ -137,7 +137,7 @@ class SummitQuerySet(models.QuerySet):
             )
             .annotate(
                 prominence=prominence_expression(),
-                dominance=F('prominence') / F('point__altitude'),
+                dominance=F('prominence') / F('point__height'),
                 distance_to_parent=Distance('point__location', 'prominence_parent__point__location'),
         )
         )
@@ -151,7 +151,7 @@ class SummitQuerySet(models.QuerySet):
         # Signed like every other slope here — the way to the key col goes down, so the
         # gradient is negative. `key_col_dh` is the drop as a negative height difference.
         return self.annotate(
-            key_col_dh=F('key_col__point__altitude') - F('point__altitude'),
+            key_col_dh=F('key_col__point__height') - F('point__height'),
             key_col_dd=Distance('point__location', 'key_col__point__location'),
             slope_to_key_col=F('key_col_dh') / F('key_col_dd'),
         )
@@ -178,7 +178,7 @@ class SummitQuerySet(models.QuerySet):
 
     def with_slope_parent(self):
         return self.select_related('slope_parent__point').annotate(
-            dh=F('slope_parent__point__altitude') - F('point__altitude'),
+            dh=F('slope_parent__point__height') - F('point__height'),
             dd=Distance('slope_parent__point__location', 'point__location'),
             slope=F('dh') / F('dd'),
         )
@@ -191,8 +191,8 @@ class SummitQuerySet(models.QuerySet):
             distance_to_horizon=Distance('horizon_parent__point__location', 'point__location'),
             beta=F('distance_to_horizon') / Value(r),
             angle=ATan(
-                ((Value(r) + F('horizon_parent__point__altitude')) * Cos(F('beta')) - (Value(r) + F('point__altitude'))) /
-                ((Value(r) + F('horizon_parent__point__altitude')) * Sin(F('beta')))
+                ((Value(r) + F('horizon_parent__point__height')) * Cos(F('beta')) - (Value(r) + F('point__height'))) /
+                ((Value(r) + F('horizon_parent__point__height')) * Sin(F('beta')))
             )
         )
 
@@ -215,7 +215,7 @@ class SummitQuerySet(models.QuerySet):
             # An island high point needs no key col: the sea is its col, so its
             # prominence is its altitude. Every other summit must have one.
             has_key_col=(
-                (Q(key_col__isnull=False) & Q(key_col__point__altitude__isnull=False))
+                (Q(key_col__isnull=False) & Q(key_col__point__height__isnull=False))
                 | Q(island_high_point=True)
             ),
             has_prominence_parent=Q(prominence_parent__point__isnull=False),
@@ -359,13 +359,13 @@ class Summit(GeoModel):
     def _check_key_col_altitude(self):
         if not (self.key_col and self.key_col.point and self.point):
             return
-        if self.key_col.point.altitude >= self.point.altitude:
+        if self.key_col.point.height >= self.point.height:
             raise ValidationError({
                 'key_col': (
                     f'{self.key_col.point.name} '
-                    f'({self.key_col.point.altitude} m) '
+                    f'({self.key_col.point.height} m) '
                     f'must be lower than {self.point.name} '
-                    f'({self.point.altitude} m).'
+                    f'({self.point.height} m).'
                 )
             })
 
@@ -373,13 +373,13 @@ class Summit(GeoModel):
         if not (self.prominence_parent and self.prominence_parent.point and self.point):
             return
 
-        if self.prominence_parent.point.altitude <= self.point.altitude:
+        if self.prominence_parent.point.height <= self.point.height:
             raise ValidationError({
                 'prominence_parent': (
                     f'{self.prominence_parent.point.name} '
-                    f'({self.prominence_parent.point.altitude} m) '
+                    f'({self.prominence_parent.point.height} m) '
                     f'must be higher than {self.point.name} '
-                    f'({self.point.altitude} m).'
+                    f'({self.point.height} m).'
                 )
             })
 
@@ -400,13 +400,13 @@ class Summit(GeoModel):
     def _check_isolation_parent_altitude(self):
         if not (self.isolation_parent and self.isolation_parent.point and self.point):
             return
-        if self.isolation_parent.point.altitude <= self.point.altitude:
+        if self.isolation_parent.point.height <= self.point.height:
             raise ValidationError({
                 'isolation_parent': (
                     f'{self.isolation_parent.point.name} '
-                    f'({self.isolation_parent.point.altitude} m) '
+                    f'({self.isolation_parent.point.height} m) '
                     f'must be higher than {self.point.name} '
-                    f'({self.point.altitude} m).'
+                    f'({self.point.height} m).'
                 )
             })
 
@@ -414,13 +414,13 @@ class Summit(GeoModel):
         # Higher, strictly: what makes the line hierarchy a tree, with no cycle to look for.
         if not (self.line_parent and self.line_parent.point and self.point):
             return
-        if self.line_parent.point.altitude <= self.point.altitude:
+        if self.line_parent.point.height <= self.point.height:
             raise ValidationError({
                 'line_parent': (
                     f'{self.line_parent.point.name} '
-                    f'({self.line_parent.point.altitude} m) '
+                    f'({self.line_parent.point.height} m) '
                     f'must be higher than {self.point.name} '
-                    f'({self.point.altitude} m).'
+                    f'({self.point.height} m).'
                 )
             })
 
@@ -478,7 +478,7 @@ class Summit(GeoModel):
         if not (self.key_col and self.key_col.point):
             return None
 
-        my_col_altitude = self.key_col.point.altitude
+        my_col_altitude = self.key_col.point.height
         visited = set()
         current = self.prominence_parent
 
@@ -488,7 +488,7 @@ class Summit(GeoModel):
             visited.add(current.pk)
 
             if current.key_col and current.key_col.point:
-                if current.key_col.point.altitude < my_col_altitude:
+                if current.key_col.point.height < my_col_altitude:
                     return current
 
             current = current.prominence_parent
@@ -497,13 +497,13 @@ class Summit(GeoModel):
 
     def compute_prominence(self):
         if self.island_high_point:
-            return self.point.altitude
+            return self.point.height
         # Prefer the queryset annotation when present, to avoid recomputation.
         annotated = getattr(self, 'prominence', None)
         if annotated is not None:
             return annotated
         if self.key_col:
-            return self.point.altitude - self.key_col.point.altitude
+            return self.point.height - self.key_col.point.height
         else:
             return None
 
@@ -603,7 +603,7 @@ class Summit(GeoModel):
                   else self._distance_m(self.key_col.point, 'distance_to_key_col'))
         if not dist_m:
             return None
-        return (self.key_col.point.altitude - self.point.altitude) / dist_m
+        return (self.key_col.point.height - self.point.height) / dist_m
 
     def slope_to_parent(self):
         if self.slope_parent and self.slope_parent.point:
@@ -617,7 +617,7 @@ class Summit(GeoModel):
 
     def ascent_to_slope_parent(self):
         if self.slope_parent and self.slope_parent.point:
-            return self.slope_parent.point.altitude - self.point.altitude
+            return self.slope_parent.point.height - self.point.height
         return None
 
     def distance_to_horizon_parent(self):
@@ -648,7 +648,7 @@ class Summit(GeoModel):
         if not (self.prominence_parent and self.prominence_parent.point and self.point):
             return None
         dist_m = self._distance_m(self.prominence_parent.point, 'distance_to_parent')
-        rise = self.prominence_parent.point.altitude - self.point.altitude
+        rise = self.prominence_parent.point.height - self.point.height
         return {
             'pk': self.prominence_parent_id,
             'name': self.prominence_parent.point.name,
@@ -683,7 +683,7 @@ class Summit(GeoModel):
         dist_m = self._distance_m(self.slope_parent.point, 'dd')
         rise = getattr(self, 'dh', None)
         if rise is None:
-            rise = self.slope_parent.point.altitude - self.point.altitude
+            rise = self.slope_parent.point.height - self.point.height
         slope = getattr(self, 'slope', None)
         if slope is None:
             slope = rise / dist_m if dist_m else None
@@ -727,7 +727,7 @@ class Summit(GeoModel):
             'name': self.key_col.point.name,
             'alt': self.key_col.point.altitude,
             'dist': dist_m,
-            'drop': self.point.altitude - self.key_col.point.altitude,
+            'drop': self.point.height - self.key_col.point.height,
             'slope': self.compute_slope_to_key_col(dist_m),
         }
 

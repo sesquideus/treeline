@@ -96,7 +96,7 @@ def drainage_runs(drainage, rivers):
         entries = [rivers[side.chain[-2]].mouth for side in drainage.sides if len(side.chain) > 1]
         entries = [point for point in entries if point is not None and point.altitude is not None]
         if len(entries) == 2:
-            high, low = sorted(entries, key=lambda point: point.altitude, reverse=True)
+            high, low = sorted(entries, key=lambda point: point.height, reverse=True)
             runs.append((meet_river, high.pk, low.pk))
     return runs
 

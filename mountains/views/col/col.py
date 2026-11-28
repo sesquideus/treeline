@@ -26,7 +26,7 @@ class DetailView(DjangoDetailView):
 
     def get_queryset(self):
         return (super().get_queryset().with_full_name()
-                .annotate(depth=F('key_for__point__altitude') - F('point__altitude'))
+                .annotate(depth=F('key_for__point__height') - F('point__height'))
                 .select_related(*self.JOINED)
                 .prefetch_related('point__countries', 'point__notes', 'point__names',
                                   # The local names in the popup titles of the two rivers.
@@ -100,4 +100,4 @@ class DetailJsonView(ColTreeView, ViewportDetailView):
     ordering = (F('depth').desc(nulls_last=True),)
 
     def rank_queryset(self):
-        return Col.objects.annotate(depth=F('key_for__point__altitude') - F('point__altitude'))
+        return Col.objects.annotate(depth=F('key_for__point__height') - F('point__height'))

@@ -285,7 +285,7 @@ class MountainDetailView(DetailView):
         eight thousand of them, and the slowest thing on the page by an order of magnitude.
         """
         point = self.object.point.location
-        altitude = self.object.point.altitude
+        altitude = self.object.point.height
         distance = Distance('point__location', point)
         # A summit standing exactly here has no slope or angle from here: null, not a
         # division by zero that takes the whole page down.
@@ -295,8 +295,8 @@ class MountainDetailView(DetailView):
             r = 6371000.0 / (1 - refraction)
             beta = apart / Value(r)
             return ATan(
-                ((Value(r) + F('point__altitude')) * Cos(beta) - Value(r + altitude))
-                / ((Value(r) + F('point__altitude')) * Sin(beta))
+                ((Value(r) + F('point__height')) * Cos(beta) - Value(r + altitude))
+                / ((Value(r) + F('point__height')) * Sin(beta))
             )
 
         return (Summit.objects
@@ -304,7 +304,7 @@ class MountainDetailView(DetailView):
                 .select_related('point')
                 .annotate(
                     distance=distance,
-                    dh=ExpressionWrapper(F('point__altitude') - Value(altitude),
+                    dh=ExpressionWrapper(F('point__height') - Value(altitude),
                                          output_field=FloatField()),
                     hhp_angle=angle(0.0),
                     hhp_angle_std=angle(0.14),
@@ -409,7 +409,7 @@ def prominence_chain(s1, s2) -> list[ChainStep]:
     cols = [(position, step) for position, step in enumerate(steps)
             if step.kind == 'col' and step.obj and step.obj.point]
     if cols:
-        position, step = min(cols, key=lambda pair: pair[1].obj.point.altitude)
+        position, step = min(cols, key=lambda pair: pair[1].obj.point.height)
         steps[position] = replace(step, lowest=True)
     return steps
 

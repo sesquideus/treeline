@@ -33,7 +33,7 @@ def compute(kind, summits=None, progress=None, say=None):
     parent_field, stamp_field, method = KINDS[kind]
     rows = [(pk, loc.y, loc.x, alt) for pk, loc, alt in
             Summit.objects.filter(point__location__isnull=False)
-            .values_list('pk', 'point__location', 'point__altitude')]
+            .values_list('pk', 'point__location', 'point__height')]
     keys = None if summits is None else list(summits.values_list('pk', flat=True))
     say(f'{len(rows)} summits loaded; building the tree')
     result = method(rows, keys, lambda done, total: progress('search', done, total))
