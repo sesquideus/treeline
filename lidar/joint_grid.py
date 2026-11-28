@@ -79,7 +79,7 @@ def code_fingerprint():
     import rasterio
     import catchments
     import compact
-    parts = [inspect.getsource(f) for f in (joint.reader, joint.files, joint._warp, joint.correction,
+    parts = [inspect.getsource(f) for f in (joint.reader, joint.files, joint._warp, joint._warp_into, joint.correction,
                                             joint.drop_islands, joint._state, catchments.despike,
                                             catchments.heights, compact.quantize, _block)]
     parts += [repr(v) for v in (joint.ORDER, joint.HEIGHTS, joint.ISLAND, joint.CRS, catchments.SPIKE, catchments.MODEL,

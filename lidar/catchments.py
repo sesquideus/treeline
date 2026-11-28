@@ -150,6 +150,9 @@ def label_tile(z, w, h, r0, c0, W, H):
     return ptr, lab, edge
 
 
+PASS_SLOTS = 8      # pairs of catchments kept per node in `tile_passes`' table, the rest in a Dict
+
+
 @njit(cache=True)
 def tile_passes(z, ptr, lab, labg, node_of, nnodes, w, h, r0, c0, W):
     """
@@ -157,9 +160,16 @@ def tile_passes(z, ptr, lab, labg, node_of, nnodes, w, h, r0, c0, W):
     with, for each, the catchments of its higher neighbours in the scan order (node, label: `labg`,
     the gid its climb leads to), its own node if it is a top, and the label of its steepest
     higher neighbour.
+
+    A pair (a < b) is kept in a's bucket of PASS_SLOTS slots (partner, best cell): on flat ground a
+    tile has some 31 million meetings of 4 million pairs, and the buckets of the nodes near the row
+    being scanned stay in the cache, where a hash table of all pairs missed it at every meeting. The
+    rare node with more partners spills into a Dict.
     """
     n = w * h
-    best = Dict.empty(key_type=types.int64, value_type=types.int64)
+    bk = np.full(nnodes * PASS_SLOTS, -1, np.int32)     # partner node, -1 an empty slot
+    bv = np.empty(nnodes * PASS_SLOTS, np.int32)        # the best cell so far
+    over = Dict.empty(key_type=types.int64, value_type=types.int64)
     lst = np.empty(9, np.int64)
     for v in range(n):
         if ptr[v] == -2:
@@ -167,20 +177,23 @@ def tile_passes(z, ptr, lab, labg, node_of, nnodes, w, h, r0, c0, W):
         y = v // w
         x = v - y * w
         gv = (r0 + y) * W + c0 + x
+        zv = z[v]
         m = 0
         if ptr[v] == v:
             lst[0] = node_of[v]
             m = 1
+        interior = y > 0 and y < h - 1 and x > 0 and x < w - 1
         for dy in range(-1, 2):
             for dx in range(-1, 2):
                 if dy == 0 and dx == 0:
                     continue
                 yy = y + dy
                 xx = x + dx
-                if yy < 0 or yy >= h or xx < 0 or xx >= w:
+                if not interior and (yy < 0 or yy >= h or xx < 0 or xx >= w):
                     continue
                 q = yy * w + xx
-                if z[q] <= 0 or not _above(z[q], (r0 + yy) * W + c0 + xx, z[v], gv):
+                zq = z[q]
+                if zq <= 0 or not _above(zq, gv + dy * W + dx, zv, gv):
                     continue
                 a = node_of[lab[q]]
                 dup = False
@@ -197,16 +210,36 @@ def tile_passes(z, ptr, lab, labg, node_of, nnodes, w, h, r0, c0, W):
                 a, b = lst[i], lst[j]
                 if a > b:
                     a, b = b, a
+                base = a * PASS_SLOTS
+                placed = False
+                for sl in range(PASS_SLOTS):
+                    p = bk[base + sl]
+                    if p == b:
+                        u = bv[base + sl]
+                        yu = u // w
+                        if _above(zv, gv, z[u], (r0 + yu) * W + c0 + (u - yu * w)):
+                            bv[base + sl] = v
+                        placed = True
+                        break
+                    if p == -1:
+                        bk[base + sl] = b
+                        bv[base + sl] = v
+                        placed = True
+                        break
+                if placed:
+                    continue
                 key = a * nnodes + b
-                if key in best:
-                    u = best[key]
+                if key in over:
+                    u = over[key]
                     yu = u // w
-                    gu = (r0 + yu) * W + c0 + (u - yu * w)
-                    if not _above(z[v], gv, z[u], gu):
+                    if not _above(zv, gv, z[u], (r0 + yu) * W + c0 + (u - yu * w)):
                         continue
-                best[key] = v
+                over[key] = v
     mark = np.zeros(n, np.bool_)
-    for v in best.values():
+    for sl in range(nnodes * PASS_SLOTS):
+        if bk[sl] >= 0:
+            mark[bv[sl]] = True
+    for v in over.values():
         mark[v] = True
     cells = np.flatnonzero(mark)
     k = len(cells)
@@ -466,7 +499,7 @@ def resolve(labels, keys, vals):
     out = labels.copy()
     for i in range(len(out)):
         x = out[i]
-        for _ in range(1 << 30):
+        for _ in range(len(keys) + 1):      # a chain passes each key at most once
             if x < 0:
                 break
             j = np.searchsorted(keys, x)
@@ -474,7 +507,51 @@ def resolve(labels, keys, vals):
                 x = vals[j]
             else:
                 break
+        else:
+            raise ValueError('a cycle in the forwarding')
         out[i] = x
+    return out
+
+
+@njit(cache=True)
+def resolve_table(keys, vals):
+    """
+    The forwarding (sorted `keys` -> `vals`) resolved onto itself: each key to the end of its
+    chain, as `resolve(vals, keys, vals)` gives it, but walking each chain once and writing its end
+    into every key on it (path compression). On flat terrain a tile forwards a million tops in long
+    chains, and following every chain from every key was most of the flood's time.
+    """
+    n = len(keys)
+    out = vals.copy()
+    done = np.zeros(n, np.bool_)
+    stack = np.empty(n, np.int64)
+    for i in range(n):
+        if done[i]:
+            continue
+        sp = 0
+        j = i
+        end = -1
+        for _ in range(n + 1):
+            stack[sp] = j
+            sp += 1
+            x = out[j]
+            if x < 0:
+                end = x
+                break
+            k = np.searchsorted(keys, x)
+            if k < n and keys[k] == x:
+                if done[k]:
+                    end = out[k]
+                    break
+                j = k
+            else:
+                end = x
+                break
+        else:
+            raise ValueError('a cycle in the forwarding')
+        for t in range(sp):
+            out[stack[t]] = end
+            done[stack[t]] = True
     return out
 
 
@@ -512,6 +589,60 @@ def keep_passes(order, own, nb, nnodes):
     return keep
 
 
+@njit(cache=True)
+def remap_keep(order, own, nb, rep, newidx, nnodes):
+    """
+    `keep_passes` over the passes remapped to the nodes going up (`rep`: each node's
+    representative, -1 none; `newidx`: a carried node's new index), remapping each pass on the fly
+    rather than building the remapped arrays for every pass, nearly all of which are dropped; then
+    `own` and `nb` remapped for the kept passes only. A cell's own node stays its own only while it
+    is carried as itself.
+    """
+    seen = Dict.empty(key_type=types.int64, value_type=types.boolean)
+    keep = np.zeros(len(own), np.bool_)
+    lst = np.empty(9, np.int64)
+    for k in order:
+        m = 0
+        o = own[k]
+        if o >= 0 and rep[o] == o:
+            lst[0] = newidx[o]
+            m = 1
+        for j in range(8):
+            a = nb[k, j]
+            if a < 0 or rep[a] < 0:
+                continue
+            a = newidx[rep[a]]
+            dup = False
+            for i in range(m):
+                if lst[i] == a:
+                    dup = True
+            if not dup:
+                lst[m] = a
+                m += 1
+        for i in range(m):
+            for j in range(i + 1, m):
+                a, b = lst[i], lst[j]
+                if a > b:
+                    a, b = b, a
+                key = a * nnodes + b
+                if key not in seen:
+                    seen[key] = True
+                    keep[k] = True
+    idx = np.flatnonzero(keep)
+    k_own = np.full(len(idx), -1, np.int64)
+    k_nb = np.full((len(idx), 8), -1, np.int64)
+    for t in range(len(idx)):
+        k = idx[t]
+        o = own[k]
+        if o >= 0 and rep[o] == o:
+            k_own[t] = newidx[o]
+        for j in range(8):
+            a = nb[k, j]
+            if a >= 0 and rep[a] >= 0:
+                k_nb[t, j] = newidx[rep[a]]
+    return keep, k_own, k_nb
+
+
 def pass_order(p_z, p_gid):
     return np.lexsort((p_gid, -p_z.astype(np.float64)))
 
@@ -545,7 +676,7 @@ def reduce_block(nodes, passes, ring, bounds, W, H, thr, top_level, persist, wea
         passes['own'], passes['nb'], passes['lab'], passes['steep'], np.float32(thr), top_level)
     srt = np.argsort(f_key)
     f_key, f_val = f_key[srt], f_val[srt]
-    f_val = resolve(f_val, f_key, f_val)
+    f_val = resolve_table(f_key, f_val)
     if weak is not None:
         w_key, w_val = np.concatenate([w_key, weak[0]]), np.concatenate([w_val, weak[1]])
     w_val = resolve(w_val, f_key, f_val)       # a tile's own forwarding is not kept
@@ -562,13 +693,15 @@ def reduce_block(nodes, passes, ring, bounds, W, H, thr, top_level, persist, wea
         b = np.where(a >= 0, rep[np.maximum(a, 0)], -1)
         return np.where(b >= 0, newidx[np.maximum(b, 0)], -1)
 
-    nb = remap(passes['nb'])
     # A cell's own node stays its own only while it is carried as itself: an edge cell found
     # to be no top has climbed on into a neighbour's ground, which `nb` already holds.
-    o = passes['own']
-    own = np.full(o.shape, -1, np.int64) if not len(rep) else np.where((o >= 0) & (rep[np.maximum(o, 0)] == np.maximum(o, 0)), newidx[np.maximum(o, 0)], -1)
-    keep = keep_passes(order, own, nb, max(len(kept), 1))
-    out_passes = dict(gid=passes['gid'][keep], z=passes['z'][keep], own=own[keep], nb=nb[keep],
+    if len(rep):
+        keep, own, nb = remap_keep(order, passes['own'], passes['nb'], rep, newidx, max(len(kept), 1))
+    else:
+        none = np.full(passes['own'].shape, -1, np.int64)
+        keep = keep_passes(order, none, np.full(passes['nb'].shape, -1, np.int64), 1)
+        own, nb = np.full(int(keep.sum()), -1, np.int64), np.full((int(keep.sum()), 8), -1, np.int64)
+    out_passes = dict(gid=passes['gid'][keep], z=passes['z'][keep], own=own, nb=nb,
                       lab=resolve(passes['lab'][keep].ravel(), f_key, f_val).reshape(-1, 8),
                       steep=resolve(passes['steep'][keep], f_key, f_val))
     sel = in_ring(ring['gid'], bounds, W)
@@ -584,7 +717,7 @@ def reduce_block(nodes, passes, ring, bounds, W, H, thr, top_level, persist, wea
 
 
 @njit(cache=True)
-def fragile_labels(ptr, near, gid):
+def fragile_labels(ptr, near, w, r0, c0, W):
     """
     Each cell's label, as a gid: the top its climb reaches, unless on the way it passes a cell
     next to no data (`near`) that is no top — there it stops, at that cell, whose steepest climb
@@ -601,7 +734,8 @@ def fragile_labels(ptr, near, gid):
         p = v
         while labg[p] < 0:
             if ptr[p] == p or near[p]:
-                labg[p] = gid[p]
+                y = p // w
+                labg[p] = (r0 + y) * W + c0 + p - y * w
                 break
             stack[sp] = p
             sp += 1
@@ -617,10 +751,97 @@ def fragile_labels(ptr, near, gid):
     k = 0
     for v in range(n):
         if ptr[v] >= 0 and ptr[v] != v and near[v]:
-            wk[k] = gid[v]
+            y = v // w
+            wk[k] = (r0 + y) * W + c0 + v - y * w
             wv[k] = labg[ptr[v]]
             k += 1
     return labg, wk, wv
+
+
+@njit(cache=True)
+def climb_labels(ptr, lab, near, has_hole, w, r0, c0, W):
+    """ `fragile_labels`; with no hole in the tile's reach, simply each cell's top as a gid. """
+    if has_hole:
+        return fragile_labels(ptr, near, w, r0, c0, W)
+    n = len(lab)
+    labg = np.full(n, -1, np.int64)
+    for v in range(n):
+        t = lab[v]
+        if t >= 0:
+            y = t // w
+            labg[v] = (r0 + y) * W + c0 + t - y * w
+    return labg, np.empty(0, np.int64), np.empty(0, np.int64)
+
+
+@njit(cache=True)
+def tile_nodes(zf, ptr, lab, near, has_hole, w, h, r0, c0, W, H):
+    """
+    The tile's nodes (its tops, edge cells included) in raster order: their cells, each cell's
+    node (`node_of`, -1 none), their gid and height, and when each one's ground first reaches the
+    edge of the data (bz, bg: its highest cell, in the strict order, on the window's edge or next
+    to no data). One pass, no array of gids over the tile.
+    """
+    n = w * h
+    nt = 0
+    for v in range(n):
+        if ptr[v] == v:
+            nt += 1
+    tops = np.empty(nt, np.int64)
+    node_of = np.full(n, -1, np.int64)
+    ng = np.empty(nt, np.int64)
+    nz = np.empty(nt, np.float32)
+    k = 0
+    for v in range(n):
+        if ptr[v] == v:
+            tops[k] = v
+            node_of[v] = k
+            y = v // w
+            ng[k] = (r0 + y) * W + c0 + v - y * w
+            nz[k] = zf[v]
+            k += 1
+    bz = np.full(nt, -np.inf, np.float32)
+    bg = np.zeros(nt, np.int64)
+    for v in range(n):
+        if lab[v] < 0:
+            continue
+        y = v // w
+        x = v - y * w
+        rr = r0 + y
+        cc = c0 + x
+        if not (rr == 0 or rr == H - 1 or cc == 0 or cc == W - 1 or (has_hole and near[v])):
+            continue
+        g = rr * W + cc
+        nd = node_of[lab[v]]
+        if _above(zf[v], g, bz[nd], bg[nd]):
+            bz[nd] = zf[v]
+            bg[nd] = g
+    return tops, node_of, ng, nz, bz, bg
+
+
+@njit(cache=True)
+def ring_cells(zf, lab, labg, node_of, edge, w, h, r0, c0, W):
+    """ The tile's ring (`in_ring`: two cells deep along its edge), in raster order: gid, z, rep, lab, edge_node. """
+    cnt = 0
+    for y in range(h):
+        cnt += w if (y < 2 or y >= h - 2) else min(4, w)
+    gid = np.empty(cnt, np.int64)
+    z = np.empty(cnt, np.float32)
+    rep = np.empty(cnt, np.int64)
+    lb = np.empty(cnt, np.int64)
+    en = np.empty(cnt, np.bool_)
+    k = 0
+    for y in range(h):
+        for x in range(w):
+            if not (y < 2 or y >= h - 2 or x < 2 or x >= w - 2):
+                continue
+            v = y * w + x
+            gid[k] = (r0 + y) * W + c0 + x
+            z[k] = zf[v]
+            rep[k] = node_of[lab[v]] if lab[v] >= 0 else -1
+            lb[k] = labg[v]
+            en[k] = edge[v]
+            k += 1
+    return gid[:k], z[:k], rep[:k], lb[:k], en[:k]
 
 
 def flood_tile(zp, bounds, W, H, thr, top_level=False):
@@ -631,44 +852,33 @@ def flood_tile(zp, bounds, W, H, thr, top_level=False):
     r0, r1, c0, c1 = bounds
     h, w = r1 - r0, c1 - c0
     t, l = int(r0 > 0), int(c0 > 0)
-    z = zp[t:t + h, l:l + w]
-    zf = np.ascontiguousarray(z, dtype=np.float32).ravel()
+    zf = np.ascontiguousarray(zp[t:t + h, l:l + w], dtype=np.float32).ravel()
     ptr, lab, edge = label_tile(zf, w, h, r0, c0, W, H)
-    tops = np.flatnonzero(ptr == np.arange(len(ptr)))
-    node_of = np.full(len(zf), -1, np.int64)
-    node_of[tops] = np.arange(len(tops))
-    yy, xx = np.divmod(np.arange(len(zf), dtype=np.int64), w)
-    gid = (r0 + yy) * W + c0 + xx
-    rr, cc = r0 + yy, c0 + xx
-    on_border = (rr == 0) | (rr == H - 1) | (cc == 0) | (cc == W - 1)
     # next to no data: beyond it the key col may lie as well
-    hole = np.zeros((h + 2, w + 2), np.bool_)
-    hole[1 - t:1 - t + zp.shape[0], 1 - l:1 - l + zp.shape[1]] = zp <= 0
-    near = np.zeros((h, w), np.bool_)
-    for dy in (0, 1, 2):
-        for dx in (0, 1, 2):
-            near |= hole[dy:dy + h, dx:dx + w]
-    on_border |= near.ravel()
+    holes = zp <= 0
+    has_hole = bool(holes.any())
+    near = np.zeros(1, np.bool_)
+    if has_hole:
+        hole = np.zeros((h + 2, w + 2), np.bool_)
+        hole[1 - t:1 - t + zp.shape[0], 1 - l:1 - l + zp.shape[1]] = holes
+        near = np.zeros((h, w), np.bool_)
+        for dy in (0, 1, 2):
+            for dx in (0, 1, 2):
+                near |= hole[dy:dy + h, dx:dx + w]
+        near = near.ravel()
     # A catchment reaches the window's edge at its highest cell there: from then on its ground does.
-    bz = np.full(len(tops), -np.inf, np.float32)
-    bg = np.zeros(len(tops), np.int64)
-    sel = np.flatnonzero(on_border & (lab >= 0))
-    sel = sel[np.lexsort((gid[sel], -zf[sel]))]          # the highest first, in the strict order
-    nd, first = np.unique(node_of[lab[sel]], return_index=True)
-    bz[nd] = zf[sel[first]]
-    bg[nd] = gid[sel[first]]
-    nodes = dict(gid=gid[tops], z=zf[tops], bz=bz, bg=bg)
-    labg, wk, wv = fragile_labels(ptr, near.ravel(), gid)
+    tops, node_of, ng, nz, bz, bg = tile_nodes(zf, ptr, lab, near, has_hole, w, h, r0, c0, W, H)
+    nodes = dict(gid=ng, z=nz, bz=bz, bg=bg)
+    labg, wk, wv = climb_labels(ptr, lab, near, has_hole, w, r0, c0, W)
     cells, p_gid, p_own, p_nb, p_lab, p_steep = tile_passes(zf, ptr, lab, labg, node_of, max(len(tops), 1), w, h,
                                                             r0, c0, W)
     passes = dict(gid=p_gid, z=zf[cells], own=p_own, nb=p_nb, lab=p_lab, steep=p_steep)
-    rsel = np.flatnonzero(in_ring(gid, bounds, W))
-    rl = lab[rsel]
-    ring = dict(gid=gid[rsel], z=zf[rsel], rep=np.where(rl >= 0, node_of[np.maximum(rl, 0)], -1),
-                lab=labg[rsel], edge_node=edge[rsel])
+    rg, rz, rrep, rlab, ren = ring_cells(zf, lab, labg, node_of, edge, w, h, r0, c0, W)
+    ring = dict(gid=rg, z=rz, rep=rrep, lab=rlab, edge_node=ren)
+    del ptr, lab, labg, node_of
     out = reduce_block(nodes, passes, ring, bounds, W, H, thr, top_level, persist=False, weak=(wk, wv))
-    out['stats'] = dict(cells=int(len(zf)), tops=int(len(tops) - edge.sum()), edge_nodes=int(edge.sum()),
-                        passes=int(len(cells)))
+    ne = int(edge.sum())
+    out['stats'] = dict(cells=int(len(zf)), tops=int(len(tops) - ne), edge_nodes=ne, passes=int(len(cells)))
     return out
 
 
@@ -1080,8 +1290,8 @@ def engine_fingerprint():
     import inspect
     fs = (label_tile, tile_passes, fragile_labels, reduce_core, edge_times, representatives, resolve, keep_passes, pass_order,
           is_edge, in_ring, reduce_block, flood_tile, seam_passes, merge, _above, _find, _store_tile_job,
-          _store_merge_job, _ring_mask)
-    parts = [inspect.getsource(getattr(f, 'py_func', f)) for f in fs]
+          _store_merge_job, _ring_mask, resolve_table, remap_keep, climb_labels, tile_nodes, ring_cells)
+    parts = [inspect.getsource(getattr(f, 'py_func', f)) for f in fs] + [f'PASS_SLOTS = {PASS_SLOTS}']
     return hashlib.sha256('\n'.join(parts).encode()).hexdigest()[:16]
 
 
@@ -1277,7 +1487,7 @@ def walk(tops, col, hz, cz, far):
     tb = []
     for s in range(n):
         p = far[s]
-        for _ in range(1 << 30):
+        for _ in range(n + 1):           # each step reaches another top
             if p < 0:
                 break
             i = np.searchsorted(tops, p)
@@ -1290,6 +1500,8 @@ def walk(tops, col, hz, cz, far):
                 ta.append(tops[s])
                 tb.append(p)
             p = far[i]
+        else:
+            raise ValueError('a cycle in the walk')
         out[s] = p
     if len(ta):
         tie_a = np.array(ta)
@@ -1304,7 +1516,7 @@ def resolve_weak(labels, keys, vals, weak):
     hit = np.zeros(len(out), np.bool_)
     for i in range(len(out)):
         x = out[i]
-        for _ in range(1 << 30):
+        for _ in range(len(keys) + 1):      # a chain passes each key at most once
             if x < 0:
                 break
             j = np.searchsorted(keys, x)
@@ -1313,6 +1525,8 @@ def resolve_weak(labels, keys, vals, weak):
                 x = vals[j]
             else:
                 break
+        else:
+            raise ValueError('a cycle in the forwarding')
         out[i] = x
     return out, hit
 
@@ -1333,7 +1547,7 @@ def walk_settled(tops, col, hz, cz, far, border, weak):
     for s in range(n):
         ok = not border[s] and not weak[s]
         p = far[s]
-        for _ in range(1 << 30):
+        for _ in range(n + 1):           # each step reaches another top
             if not ok or p < 0:
                 break
             i = np.searchsorted(tops, p)
@@ -1346,6 +1560,8 @@ def walk_settled(tops, col, hz, cz, far, border, weak):
                 ok = False
                 break
             p = far[i]
+        else:
+            raise ValueError('a cycle in the walk')
         out[s] = ok
     return out
 

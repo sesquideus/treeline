@@ -586,3 +586,22 @@ class StoreTests(unittest.TestCase):
                     break
                 got, _ = self.stored(z, 8, d)
                 self.assertSame(got, want)
+
+
+class ForwardingTests(unittest.TestCase):
+    def test_a_cycle_raises(self):
+        """ A forwarding that loops is an error, not a hang: 1 -> 2 -> 1. """
+        from catchments import resolve, resolve_table, resolve_weak
+        keys, vals = np.array([1, 2], np.int64), np.array([2, 1], np.int64)
+        with self.assertRaises(ValueError):
+            resolve(np.array([1], np.int64), keys, vals)
+        with self.assertRaises(ValueError):
+            resolve_weak(np.array([1], np.int64), keys, vals, np.zeros(2, np.bool_))
+        with self.assertRaises(ValueError):
+            resolve_table(keys, vals)
+
+    def test_chains_resolve(self):
+        from catchments import resolve, resolve_table
+        keys, vals = np.array([1, 2, 3, 5], np.int64), np.array([2, 3, 7, -1], np.int64)
+        self.assertEqual(resolve(np.array([1, 4, 5, -1], np.int64), keys, vals).tolist(), [7, 4, -1, -1])
+        self.assertEqual(resolve_table(keys, vals).tolist(), [7, 7, 7, -1])
