@@ -76,13 +76,17 @@ SOURCES = [
          datum='orthometric (Genova 1942)', heights=None, years='2013–2014 (not accepted by MASE)',
          licence='CC BY 4.0 (MASE)', lidar=True),
     dict(key='SI', label='LSS DMR1 (ARSO)', country='SI', dirs=['intcm/SI', 'SI_ARSO_cm'], pattern='tiles/*.tif',
-         res=1.0, crs='D96 / TM (EPSG:3794)', tiles='1 km tiles', datum='SVS2000 Trieste (PROJ: si_gurs_SLO-VTP2024)',
-         heights=None, years='2011–2015', licence='ARSO open data', lidar=True),
+         res=1.0, crs='D96 / TM (EPSG:3794)', tiles='1 km tiles', datum='SVS2000 Trieste (EPSG:5779)',
+         # SVS2000 -> SVS2010 (si_gurs_SLO-VTP2024) -> D96 ellipsoid (si_gurs_SLO-VRP2016-Koper) -> EGM2008
+         heights='EPSG:4765+5779', years='2011–2015', licence='ARSO open data', lidar=True),
+    dict(key='FR', label='LiDAR HD MNT (IGN)', country='FR', dirs=['intcm/FR'], pattern='tiles/*.tif', res=0.5,
+         crs='RGF93 v1 / Lambert-93 (EPSG:2154)', tiles='1 km tiles', datum='NGF-IGN69 (EPSG:5720)',
+         heights='EPSG:4258+5720', years='2021–2022 (the Alps)', licence='Licence Ouverte 2.0 (IGN)', lidar=True),
 ]
 BY_KEY = {s['key']: s for s in SOURCES}
 # Where two sources cover the same ground, the one a run takes: the finer first, then by this order
 # (the newer survey before the older; a country's own survey before a national or foreign one).
-PRIORITY = ['IT-MASE05', 'CH', 'IT-TN', 'SK', 'CZ', 'AT', 'PL-EVRF', 'PL-KRON86', 'SI', 'IT-FVG', 'IT-MASE']
+PRIORITY = ['IT-MASE05', 'CH', 'FR', 'IT-TN', 'SK', 'CZ', 'AT', 'PL-EVRF', 'PL-KRON86', 'SI', 'IT-FVG', 'IT-MASE']
 
 
 def priority(key):

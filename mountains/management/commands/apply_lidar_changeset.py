@@ -476,7 +476,7 @@ class Command(BaseCommand):
         A link may carry `line_parent: null`: the line parent let go of in the same save (a summit
         whose parents both became lower than it can drop neither alone, each refused for the other).
         A link may carry the summit's new isolation too (`isolation`: parent, nhp, and a
-        `source` if not the lidar), checked together with the rest: two summits trading places
+        `source` if not the lidar; a null parent lets go of the attribution), checked together with the rest: two summits trading places
         in height can change neither their parents nor their isolations one at a time, since
         each would point at the lower one for a moment.
         """
@@ -515,12 +515,14 @@ class Command(BaseCommand):
                 continue
             iso = link.get('isolation')
             if iso:
-                iso = dict(iso, parent=self.summit_spec(iso['parent']), nhp=Point(iso['nhp'][1], iso['nhp'][0], srid=4326))
-                if iso['parent'] is None:
+                cleared = iso.get('parent') is None          # the ground stands, its attribution is let go of
+                iso = dict(iso, parent=None if cleared else self.summit_spec(iso['parent']),
+                           nhp=Point(iso['nhp'][1], iso['nhp'][0], srid=4326))
+                if iso['parent'] is None and not cleared:
                     self.stdout.write(f'  ! {link.get("summit_name")}: isolation parent not found as such: skipped')
                     self.counts['skipped'] += 1
                     continue
-                if (summit.isolation_parent_id == iso['parent'].pk and summit.nearest_higher_point is not None
+                if (summit.isolation_parent_id == (iso['parent'] and iso['parent'].pk) and summit.nearest_higher_point is not None
                         and summit.nearest_higher_point.distance(iso['nhp']) < 1e-7):
                     iso = None                       # it has it already
             drop_line = 'line_parent' in link and link['line_parent'] is None and summit.line_parent_id is not None
@@ -549,7 +551,7 @@ class Command(BaseCommand):
             summit.island_high_point = False         # a key col: it is no island's high point
             summit.prominence_source = self.lidar if parent else None
             if iso:
-                if summit.isolation_parent_id != iso['parent'].pk:
+                if summit.isolation_parent_id != (iso['parent'] and iso['parent'].pk):
                     summit.isolation_name = None
                 summit.nearest_higher_point, summit.isolation_parent = iso['nhp'], iso['parent']
                 summit.isolation_source = Source.objects.get_or_create(name=iso['source'])[0] if iso.get('source') else self.lidar
@@ -594,8 +596,10 @@ class Command(BaseCommand):
     def remove_summit(self, r):
         """
         A summit this tooling made that is none: a top only because the data stops there (the
-        ground rises on beyond a border). By position, unnamed and from the lidar only; refused
-        while it is any summit's prominence parent or anything else refers to it. A summit it
+        ground rises on beyond a border), or a spike the data kept. By position, unnamed and from
+        the lidar only; refused while it is any summit's prominence parent or anything else refers
+        to it, except as a slope, horizon or line parent, which are let go of (rerun `compute_slope_horizon`;
+        a line parent is found again by the next line pass). A summit it
         was the isolation parent of keeps its nearest higher point, which is real ground, and
         loses only the attribution, with a note saying why. Its key col goes too if nothing
         else needs it.
@@ -609,7 +613,11 @@ class Command(BaseCommand):
         point, key_col = s.point, s.key_col
         blockers = []
         # Derived rows (the map's zooms) go with the summit; isolation children are handled below.
-        for obj, allowed in ((s, {('Summit', 'isolation_parent'), ('SummitMapZoom', 'summit')}),
+        # Slope and horizon parents are derived too (`compute_slope_horizon`, rerun after): let go of. So is
+        # a line parent that was no summit: the summit is left with none, for the next line pass.
+        derived = {('Summit', 'slope_parent'), ('Summit', 'horizon_parent'), ('Summit', 'horizon_parent_std'),
+                   ('Summit', 'line_parent')}
+        for obj, allowed in ((s, {('Summit', 'isolation_parent'), ('SummitMapZoom', 'summit')} | derived),
                              (point, {('PointName', 'point'), ('Note', 'point')})):
             for rel in obj._meta.related_objects:
                 if (rel.related_model.__name__, rel.field.name) in allowed or rel.related_model._meta.auto_created:
@@ -622,6 +630,13 @@ class Command(BaseCommand):
             self.stdout.write(f'  ! unnamed summit at {r["at"]}: still referred to by {", ".join(blockers)}: not removed')
             self.counts['skipped'] += 1
             return
+        for _, field in derived:
+            extra = {'line_cutoff': None, 'line_source': None} if field == 'line_parent' else {}
+            freed = Summit.objects.filter(**{field: s}).update(**{field: None}, **extra)
+            if freed:
+                self.stdout.write(f'  - {freed} summits let go of it as {field.replace("_", " ")} '
+                                  + ('(no line parent until the next line pass)' if field == 'line_parent'
+                                     else '(rerun `compute_slope_horizon`)'))
         for child in Summit.objects.filter(isolation_parent=s).select_related('point'):
             child.isolation_parent, child.isolation_name = None, None
             child.full_clean()

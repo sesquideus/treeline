@@ -847,6 +847,19 @@ class RemoveSummitTests(TestCase):
         self.assertIn('not removed', out)
         self.assertTrue(Summit.objects.filter(pk=self.edge.pk).exists())
 
+    def test_slope_horizon_and_line_children_let_go_of_it(self):
+        self.lower.slope_parent = self.lower.horizon_parent = self.lower.horizon_parent_std = self.edge
+        self.lower.line_parent, self.lower.line_cutoff = self.edge, 30
+        self.lower.line_source = Source.objects.get(name='DMR 5.0')
+        self.lower.save()
+        out = ApplyTests.run_it(self, self.data())
+        self.assertIn('1 summits removed', out)
+        self.assertIn('compute_slope_horizon', out)
+        self.lower.refresh_from_db()
+        self.assertEqual((self.lower.slope_parent, self.lower.horizon_parent, self.lower.horizon_parent_std),
+                         (None, None, None))
+        self.assertEqual((self.lower.line_parent, self.lower.line_cutoff), (None, None))
+
     def test_a_named_summit_is_never_taken(self):
         self.edge.point.name = 'Somár'
         self.edge.point.save()

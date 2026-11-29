@@ -1,8 +1,12 @@
 """
 Line parents (`Summit.line_parent`) as a changeset, from either engine's output:
 
-    LINE=P10.json CUTOFF=30 SOURCE='DMR 5.0' OUT=lines.json [RADIUS=150] \
+    LINE=P10.json CUTOFF=30 SOURCE='DMR 5.0' OUT=lines.json [RADIUS=150] [LINE_CUTOFF=100] [KEEP='DMR 5.0'] \
         uv run python manage.py shell < lidar/line_changeset.py
+
+CUTOFF picks the tops that get a link; LINE_CUTOFF (default CUTOFF) is the cutoff the walk counted (a
+`joint.py` run's `stats.line_cutoff`), stored with each link. KEEP: line sources whose links stay as
+they are (a finer walk, e.g. DMR 5.0's at 30).
 
 LINE is `catchments.py dmr5` output ({summits: [{top, prom, border, line}]}) or
 `southamerica/line_parents.py` output ([{lat, lon, line}]). Each top of at least CUTOFF is
@@ -24,11 +28,14 @@ CUTOFF = float(os.environ['CUTOFF'])
 SOURCE = os.environ['SOURCE']
 RADIUS = float(os.environ.get('RADIUS', 150))
 OUT = os.environ['OUT']
+LINE_CUTOFF = float(os.environ.get('LINE_CUTOFF', CUTOFF))
+KEEP = set(filter(None, os.environ.get('KEEP', '').split(',')))
+SKIP_SOURCES = set(filter(None, os.environ.get('SKIP_SOURCES', '').split(',')))   # a run's tops on these (e.g. GEDTM30): none
 
 if isinstance(src, dict):
     tops = [dict(at=tuple(x['top']), line=tuple(x['line']) if 'line' in x else None,
                  edge=x.get('border', False))
-            for x in src['summits'] if x['prom'] >= CUTOFF]
+            for x in src['summits'] if x['prom'] >= CUTOFF and x.get('source') not in SKIP_SOURCES]
 else:
     tops = [dict(at=(x['lat'], x['lon']), line=tuple(x['line']) if x['line'] else None, edge=x.get('edge', False))
             for x in src]
@@ -39,7 +46,8 @@ lons = [t['at'][1] for t in tops]
 box = Polygon.from_bbox((min(lons) - 0.05, min(lats) - 0.05, max(lons) + 0.05, max(lats) + 0.05))
 box.srid = 4326
 summits = list(Summit.objects.filter(point__location__intersects=box)
-               .values_list('pk', 'point__location', 'point__altitude'))
+               .values_list('pk', 'point__location', 'point__height'))
+kept = set(Summit.objects.filter(point__location__intersects=box, line_source__name__in=KEEP).values_list('pk', flat=True))
 print(len(summits), 'database summits around')
 
 KM_LAT = 110.574
@@ -86,11 +94,14 @@ for t in tops:
     if s is None:
         stats['top not in the database'] += 1
         continue
+    if s in kept:
+        stats['kept (a finer walk\'s)'] += 1
+        continue
     if t['edge']:
         stats['ground reaches the edge of the data'] += 1
         continue
     if t['line'] is None:
-        links.append(dict(summit_at=list(where[s]), parent_at=None, cutoff=CUTOFF, source=SOURCE))
+        links.append(dict(summit_at=list(where[s]), parent_at=None, cutoff=LINE_CUTOFF, source=SOURCE))
         stats['none (island high point)'] += 1
         continue
     p = summit_of.get(t['line'])
@@ -100,7 +111,7 @@ for t in tops:
     if height[p] is not None and height[s] is not None and height[p] <= height[s]:
         stats['line parent not higher in the database'] += 1
         continue
-    links.append(dict(summit_at=list(where[s]), parent_at=list(where[p]), cutoff=CUTOFF, source=SOURCE))
+    links.append(dict(summit_at=list(where[s]), parent_at=list(where[p]), cutoff=LINE_CUTOFF, source=SOURCE))
     stats['linked'] += 1
 
 json.dump(dict(sources=dict(lidar=SOURCE, names='OpenStreetMap'), line_parents=links), open(OUT, 'w'), indent=0)

@@ -24,7 +24,8 @@ Never degrade (as in `catchments_db.py`, plus):
 - A summit is matched to a top at its height (EGM2008, within 1.5 m; 3 m where its datum is
   unknown) within 30 m, else within 600 m (it is moved onto it: list coordinates can be that far off), else to the nearest top within
   30 m. A height off by more than BIG is for review, and its key col and parent stay: the point may
-  be on the wrong top. Two database summits on one top are for review, both left as they are.
+  be on the wrong top; unless it is a model-era height (OSM, Wikidata, a 1″ model) within 100 m of the
+  top (by any amount; BIG_MODEL caps it if set): then it is moved onto the top, the old height in a note. Two database summits on one top are for review, both left as they are.
 - Key cols and parents change only on settled tops (ground inside the data) and where they came
   from the lidar, Freemap measurements, a guess, Wikipedia or nowhere; where they came from a
   computed list (Peaklist, FABDEM), also when the prominence moves by no more than LIST_DP.
@@ -63,8 +64,22 @@ NEW = os.environ.get('NEW', os.environ['COUNTRIES']).split(',')
 SAME, FAR, FAR_LEVEL = 30, 300, 600
 TWIN = 1500                 # m: a new top this near a database summit of its height is that summit, misplaced
 P_MIN = float(os.environ.get('P_MIN', 30))
+# Lower in the mountains and where OSM names the top (the user, 2026-11-29): P_LOW from LOW_ABOVE m (EGM2008) up, and
+# a top an OpenStreetMap peak with a name stands on (within 60 m) at any height; P_MIN elsewhere (lowland mounds).
+P_LOW = float(os.environ.get('P_LOW', P_MIN))
+LOW_ABOVE = float(os.environ.get('LOW_ABOVE', 800))
 NEEDLE = 10
 BIG = float(os.environ.get('BIG', 5))
+# tops of the lidar that are no ground (spikes, a bridge deck, noise over water), found by hand or by the
+# footprint check: never added as summits. [{at: [lat, lon], m, why}]
+NOT_SUMMITS = json.load(open(os.environ.get('NOT_SUMMITS', path('products', 'not-summits.json')))) \
+    if os.path.exists(os.environ.get('NOT_SUMMITS', path('products', 'not-summits.json'))) else []
+# A height from the 1″ model era (an OpenStreetMap or Wikidata `ele` burned in, or the model's own) on a point
+# within 30 m of a lidar top is that top's height badly measured, not another top: moved onto it up to BIG_MODEL
+# apart (a spoil heap's OSM height can be years old). Over 20 m apart it is marked W, as the review rule says.
+MODEL_ERA = {'OpenStreetMap', 'Wikidata', 'GEDTM30 v1.2 (OpenGeoHub, CC BY 4.0)', 'FABDEM V1-2', 'Copernicus GLO-30'}
+NEAR_MODEL = 100.0          # m: a model-era point this near a lidar top is that top (1″ cells, OSM offsets)
+BIG_MODEL = float(os.environ.get('BIG_MODEL', 1e9))   # no cap: inside the lidar, the model decides nothing
 LIST_DP = float(os.environ.get('LIST_DP', 30))
 PROTECTED = {'Państwowy zasób geodezyjny i kartograficzny', 'Výskum a ochrana Malej Fatry 2017'}
 JOINT = os.environ.get('JOINT', 'Joint lidar 1 m (DMR 5.0, DMR 5G, NMT, ALS-DGM, DGM1)')
@@ -208,6 +223,7 @@ egm = lambda p: p.altitude_egm2008 if p.altitude_egm2008 is not None else p.alti
 
 review = collections.defaultdict(list)
 points, relinks, new = [], [], {}
+link_colh = {}              # relinked summit pk -> its key col's EGM2008 height after the change
 
 
 def label(s):
@@ -240,7 +256,11 @@ def osm_names(p, lang):
     return out
 
 
-def fix(point, lat, lon, alt, datum, src_name):
+fixed_h = {}                # point pk -> its EGM2008 height once the fixes are applied
+
+
+def fix(point, lat, lon, alt, datum, src_name, h):
+    fixed_h[point.pk] = h
     return dict(point=point.pk, name=point.name, lat=lat, lon=lon, altitude=alt, datum=datum, source=src_name)
 
 
@@ -304,9 +324,16 @@ def parent_ref(t, proven=True):
     s = twin(pt) or named_db(k, FAR_NAMED)
     if s is not None and egm(s.point) > t['h']:         # higher than the child, as a parent must be
         return dict(pk=s.pk, name=s.point.name)
-    if pt['model'] or s is not None or ('col' in pt and dist(pt['top'], pt['col']) < NEEDLE):
-        return None             # no new summit beyond the lidar, nor where the database may hold it
-    return dict(new=ensure(pt, 'the parent of a summit there'))
+    no_ground = any(dist(pt['top'], tuple(n['at'])) <= n['m'] for n in NOT_SUMMITS)
+    if not (pt['model'] or s is not None or no_ground or ('col' in pt and dist(pt['top'], pt['col']) < NEEDLE)):
+        return dict(new=ensure(pt, 'the parent of a summit there'))
+    # No new summit beyond the lidar, nor where the database may hold it: the next one up the run's chain,
+    # higher and more prominent still, rather than none (a summit lacks a parent only at the border).
+    up = parent_ref(pt, proven)
+    if up is not None:
+        review['parent: the next one up (the run\'s own could not be placed)'].append(
+            dict(at=t['top'], p=t['p'], skipped=pt['top'], parent=up.get('name') or up.get('new')))
+    return up
 
 
 if BORDER_ONLY:
@@ -336,7 +363,8 @@ for s in sorted(checked, key=lambda s: -egm(s.point)):
     level = [t for t in near if abs(t['h'] - h) <= tol]
     t = next((t for t in level if dist(pos(s), t['top']) <= SAME), None) or \
         next((t for t in level if tuple(t['top']) not in claimed), None) or \
-        next((t for t in near if dist(pos(s), t['top']) <= SAME), None)
+        next((t for t in near if dist(pos(s), t['top']) <= SAME), None) or \
+        (next((t for t in near if dist(pos(s), t['top']) <= NEAR_MODEL), None) if src(s.point) in MODEL_ERA else None)
     if t is None:
         far = near[0] if near else None
         review['no lidar top of P10 near it'].append(dict(
@@ -363,14 +391,24 @@ for s, t in pairs:
     if d > SAME:
         review['moved onto its top, more than 30 m (applied)'].append(dict(
             summit=label(s), m=round(d), alt=p.altitude, lidar=t['alt']))
-    if abs(dh) > BIG:
+    era = src(p) in MODEL_ERA and d <= NEAR_MODEL and abs(dh) <= BIG_MODEL
+    if abs(dh) > BIG and era:
+        review['model-era height moved onto its lidar top (applied)'].append(dict(
+            summit=label(s), alt=p.altitude, lidar=t['alt'], m=round(d, 1), source=src(p)))
+    if abs(dh) > BIG and not era:
         review['height off by more than 5 m (left as it is)'].append(dict(
             summit=label(s), alt=p.altitude, lidar=t['alt'], m=round(d, 1), source=src(p),
             p_db=round(s.prominence or 0, 1), p_lidar=t['p']))
         continue
     if t['alt'] is not None and not BORDER_ONLY and src(p) not in PROTECTED and (src(p) not in NATIVE or d > SAME) and (d > SAME or abs(t['alt'] - p.altitude) >= 0.05 or
                                     (p.altitude_datum.code if p.altitude_datum_id else None) != t['datum']):
-        points.append(fix(p, t['top'][0], t['top'][1], t['alt'], t['datum'], t['dataset']))
+        f = fix(p, t['top'][0], t['top'][1], t['alt'], t['datum'], t['dataset'], t['h'])
+        if era and abs(dh) > BIG:
+            f['notes'] = [f'Re-measured on the lidar ({t["dataset"]}): {t["alt"]:.1f} m; it had {p.altitude:.1f} m from '
+                          f'{src(p)} ({dh:+.1f} m against the lidar, EGM2008).']
+            if abs(dh) > 20:
+                f['altitude_review'] = 'W'
+        points.append(f)
     if t['border'] or 'col' not in t:
         continue
     kc = s.key_col.point if s.key_col else None
@@ -390,12 +428,12 @@ for s, t in pairs:
     kc_datum = kc.altitude_datum.code if kc and kc.altitude_datum_id else None
     col_update = kc is not None and src(kc) not in PROTECTED | NATIVE and (
         abs(kc.altitude - t['col_alt']) >= 0.05 or kc_datum != t['col_datum'])
-    if col_update and col_dh > BIG and same_col:
+    if col_update and col_dh > BIG and same_col and src(kc) not in MODEL_ERA:   # a model's col: the lidar's wins
         review['key col height off by more than 5 m'].append(dict(
             summit=label(s), col=kc.name, col_db=kc.altitude, col_lidar=t['col_alt'], col_m=round(col_d),
             col_source=src(kc)))
         continue
-    col_fix = lambda: fix(kc, t['col'][0], t['col'][1], t['col_alt'], t['col_datum'], t['col_dataset'])
+    col_fix = lambda: fix(kc, t['col'][0], t['col'][1], t['col_alt'], t['col_datum'], t['col_dataset'], t['col_h'])
     if same_col and same_parent:
         if col_update and not BORDER_ONLY:
             points.append(col_fix())
@@ -428,6 +466,7 @@ for s, t in pairs:
         key_col = dict(new=dict(lat=t['col'][0], lon=t['col'][1], altitude=t['col_alt'], datum=t['col_datum'],
                                 source=t['col_dataset'], name=None, names=[], countries=t['col_countries']))
     link = dict(summit=s.pk, summit_name=s.point.name, key_col=key_col)
+    link_colh[s.pk] = t['col_h']
     if pr is None:
         link['parent'] = None
     elif 'pk' in pr:
@@ -437,8 +476,20 @@ for s, t in pairs:
         link['parent_at'] = dict(lat=k[0], lon=k[1])
     relinks.append(link)
 
+def p_min(t):
+    if t['p'] >= P_MIN or t['p'] < P_LOW:
+        return P_MIN if t['p'] < P_LOW else P_LOW
+    if t['h'] >= LOW_ABOVE:
+        return P_LOW
+    p = peak_near(tuple(t['top']), 60)
+    return P_LOW if p and p.get('name') else P_MIN
+
+
 for t in sorted(tops, key=lambda t: -t['p']):
-    if t['p'] < P_MIN or t['border'] or t['model'] or t['country'] not in NEW or \
+    if any(dist(tuple(t['top']), tuple(n['at'])) <= n['m'] for n in NOT_SUMMITS):
+        review['a top listed as no ground (not added)'].append(dict(top=t['top'], h=t['h'], p=t['p']))
+        continue
+    if t['p'] < p_min(t) or t['border'] or t['model'] or t['country'] not in NEW or \
             ('col' in t and dist(t['top'], t['col']) < NEEDLE):
         continue
     if tuple(t['top']) in claimed or db_near(tuple(t['top']), SAME) is not None:
@@ -455,6 +506,129 @@ for t in sorted(tops, key=lambda t: -t['p']):
             m=round(dist(t['top'], pos(named)))))
         continue
     ensure(t, f'P {t["p"]:.1f} m')
+
+
+# Consistency: the state both changesets leave behind, checked whole. A relink or a new height can put
+# a summit's parent below it (lower, or less prominent) while the summit itself is not relinked: it
+# then hangs on the first one up its parent's chain that is higher and more prominent (the user's
+# rule for parents). A line parent no longer above it is let go of; an isolation parent no longer above
+# it is listed for the NHN climb (`isolation_run.py --reclimb --only @reclimb.txt`).
+by_pk = {s.pk: s for s in summits}
+new_key = {e['key']: k for k, e in new.items()}
+link_of = {l['summit']: l for l in relinks}
+
+
+def H(n):
+    if n[0] == 'new':
+        return by_pos[new_key[n[1]]]['h']
+    s = by_pk[n[1]]
+    return fixed_h.get(s.point_id, egm(s.point))
+
+
+def P(n):
+    if n[0] == 'new':
+        return by_pos[new_key[n[1]]]['p']
+    s = by_pk[n[1]]
+    if s.pk in link_colh:
+        return H(n) - link_colh[s.pk]
+    if s.key_col_id is None:
+        return H(n) if s.island_high_point else None
+    kc = s.key_col.point
+    return H(n) - fixed_h.get(kc.pk, egm(kc))
+
+
+def ref(par):
+    return None if not par else ('new', par['new']) if 'new' in par else ('db', par['pk'])
+
+
+def parent_of(n):
+    if n[0] == 'new':
+        return ref(new[new_key[n[1]]]['parent'])
+    l = link_of.get(n[1])
+    if l is None or ('parent' not in l and 'parent_at' not in l):      # a link that keeps the parent
+        s = by_pk[n[1]]
+        return ('db', s.prominence_parent_id) if s.prominence_parent_id else None
+    if 'parent_at' in l:
+        return ('new', new[(l['parent_at']['lat'], l['parent_at']['lon'])]['key'])
+    return ref(l.get('parent'))
+
+
+def name_of(n):
+    return by_pk[n[1]].point.name if n[0] == 'db' else n[1]
+
+
+def above(r, h, p):
+    return H(r) > h and P(r) is not None and P(r) > p
+
+
+def own_link(s):
+    l = link_of.get(s.pk)
+    if l is None:
+        kc = s.key_col.point
+        l = dict(summit=s.pk, summit_name=s.point.name, key_col=dict(point=kc.pk, name=kc.name))
+        relinks.append(l)
+        link_of[s.pk] = l
+        link_colh[s.pk] = fixed_h.get(kc.pk, egm(kc))
+    return l
+
+
+held, moved_up, dropped_line, reclimb = set(), 0, 0, set()
+for _ in range(20):
+    changed = False
+    nodes = [('db', s.pk) for s in summits] + [('new', e['key']) for e in new.values()]
+    for n in nodes:
+        q = parent_of(n)
+        if q is None or (q[0] == 'db' and q[1] not in by_pk):
+            continue
+        h, p = H(n), P(n)
+        if p is None or above(q, h, p):
+            continue
+        r, seen = q, set()
+        while r is not None and r not in seen and not above(r, h, p):
+            seen.add(r)
+            r = parent_of(r)
+        if r in seen:
+            r = None
+        if n[0] == 'db':
+            s = by_pk[n[1]]
+            psrc = s.prominence_source.name if s.prominence_source_id else None
+            mine = s.pk in link_of or auto(psrc) or psrc in LISTS
+        else:
+            mine = True
+        if r is None or not mine or (n[0] == 'db' and s.key_col_id is None and s.pk not in link_colh):
+            if n not in held:
+                held.add(n)
+                review['a parent no longer above it, none found up its chain (left as it is)'].append(
+                    dict(summit=label(s) if n[0] == 'db' else n[1], parent=name_of(q), h=round(h, 2), p=round(p, 2)))
+            continue
+        if n[0] == 'new':
+            new[new_key[n[1]]]['parent'] = dict(pk=r[1], name=name_of(r)) if r[0] == 'db' else dict(new=r[1])
+        else:
+            l = own_link(s)
+            l.pop('parent', None)
+            l.pop('parent_at', None)
+            if r[0] == 'db':
+                l['parent'] = dict(pk=r[1], name=name_of(r))
+            else:
+                k = new_key[r[1]]
+                l['parent_at'] = dict(lat=k[0], lon=k[1])
+        review['parent moved up: its own parent fell below it'].append(
+            dict(summit=label(s) if n[0] == 'db' else n[1], was=name_of(q), parent=name_of(r)))
+        moved_up += 1
+        changed = True
+    if not changed:
+        break
+for s in summits:
+    n = ('db', s.pk)
+    if s.line_parent_id and s.line_parent_id in by_pk and H(('db', s.line_parent_id)) <= H(n):
+        if s.key_col_id is not None or s.pk in link_colh:
+            own_link(s)['line_parent'] = None
+            dropped_line += 1
+    if s.isolation_parent_id and s.isolation_parent_id in by_pk and H(('db', s.isolation_parent_id)) <= H(n):
+        reclimb.add(s.pk)
+open(os.path.join(D, 'reclimb.txt'), 'w').write(','.join(map(str, sorted(reclimb))))
+print(f'  consistency: {moved_up} parents moved up, {len(held)} held, {dropped_line} line parents let go of, '
+      f'{len(reclimb)} isolations to climb again (reclimb.txt)')
 
 # Every reference by number carries where the object will stand when it is applied (`was`).
 summit_point = {s.pk: s.point_id for s in summits}
