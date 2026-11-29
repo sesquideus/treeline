@@ -9,6 +9,7 @@
         <meta name="author" content="Martin Odokienko" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=1" />
         <meta http-equiv="content-type" content="text/html; charset=UTF-8" />
+        {% if freemap_token %}<meta name="freemap-token" content="{{ freemap_token }}" />{% endif %}
         <title>
             {% block title %}{% endblock title %} | TreeLine
         </title>

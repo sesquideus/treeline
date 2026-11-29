@@ -16,6 +16,7 @@ from outside the application. A bad one must degrade to defaults, not open on em
 zoom 400 or drop the reader's position because one unrelated setting went stale.
 """
 
+import json
 import re
 
 from django.test import SimpleTestCase
@@ -263,6 +264,37 @@ class BaseMapTests(SimpleTestCase):
 
     def test_a_prototype_name_is_not_a_base_map(self):
         self.assertEqual(parse_state('#base=constructor')['base'], 'freemap')
+
+
+class FreemapTokenTests(SimpleTestCase):
+    """Freemap draws zoom 19 and closer only for an app token: added there, and nowhere else."""
+
+    URL = 'https://outdoor.tiles.freemap.sk/19/1/2'
+
+    def tokened(self, key, src, z, token):
+        return call('tokenedTileUrl', evaluate(f'BASE_MAPS[{json.dumps(key)}]'), src, z, token)
+
+    def test_from_zoom_19_the_token_goes_along(self):
+        self.assertEqual(self.tokened('freemap', self.URL, 19, 'fm_a b'), self.URL + '?token=fm_a%20b')
+
+    def test_below_19_and_without_a_token_it_does_not(self):
+        self.assertEqual(self.tokened('freemap', self.URL, 18, 'fm_x'), self.URL)
+        self.assertEqual(self.tokened('freemap', self.URL, 20, ''), self.URL)
+
+    def test_other_base_maps_never_get_it(self):
+        url = 'https://tile.openstreetmap.org/19/1/2.png'
+        self.assertEqual(self.tokened('osm', url, 19, 'fm_x'), url)
+
+    def test_without_a_token_freemap_stops_where_it_draws_for_free(self):
+        freemap = evaluate('BASE_MAPS.freemap')
+        self.assertLess(freemap['maxZoom'], freemap['token']['fromZoom'])
+
+    def test_the_page_carries_the_token_only_when_set(self):
+        from django.template.loader import render_to_string
+        with self.settings(FREEMAP_TOKEN='fm_test'):
+            self.assertIn('<meta name="freemap-token" content="fm_test" />',
+                          render_to_string('core/base.html', {'freemap_token': 'fm_test'}))
+        self.assertNotIn('freemap-token', render_to_string('core/base.html', {'freemap_token': ''}))
 
 
 class WiringTests(SimpleTestCase):

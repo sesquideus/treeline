@@ -1,3 +1,5 @@
+from django.conf import settings
+
 MAIN_MENU = [
     {'label': 'Map',                'url_name': 'map'},
     {'label': 'Statistics',         'url_name': 'statistics'},
@@ -19,3 +21,7 @@ def main_menu(request):
     return {
         'main_menu': MAIN_MENU
     }
+
+
+def map_config(request):
+    return {'freemap_token': settings.FREEMAP_TOKEN}

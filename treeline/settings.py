@@ -30,6 +30,10 @@ DEBUG = config('DEBUG', default=False, cast=bool)
 ALLOWED_HOSTS = config('ALLOWED_HOSTS', cast=Csv())
 INTERNAL_IPS = config('INTERNAL_IPS', cast=Csv())
 
+# Freemap's outdoor tiles from zoom 19 on need an app token (freemap.sk, Account > App tokens);
+# without one the map stops at 18 and enlarges those. It goes to the browser, so every visitor sees it.
+FREEMAP_TOKEN = config('FREEMAP_TOKEN', default='')
+
 # The toolbar's Templates panel walks and deep-compares every template context it has seen.
 # On the mountain list — two thousand rows, each row a context frame — that is ~20 million
 # model comparisons and 30 s per request, five times the render it is supposed to be
@@ -91,6 +95,7 @@ TEMPLATES = [
                 'django.contrib.auth.context_processors.auth',
                 'django.contrib.messages.context_processors.messages',
                 'mountains.context_processors.main_menu',
+                'mountains.context_processors.map_config',
             ],
         },
     },

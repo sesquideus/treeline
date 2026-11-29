@@ -54,7 +54,11 @@ const MAP_DEFAULTS = Object.assign({
 const BASE_MAPS = {
     freemap: {
         url: 'https://outdoor.tiles.freemap.sk/{z}/{x}/{y}',
-        maxZoom: 19,
+        maxZoom: 18,
+        // From zoom 19 Freemap draws only for an app token (otherwise a "needs premium" tile).
+        // The page carries the site's token in <meta name="freemap-token">; without one the map
+        // stops at 18 and enlarges those tiles.
+        token: {fromZoom: 19, maxZoom: 20},
         attributions: '© <a href="https://www.freemap.sk">Freemap.sk</a>, © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
     },
     osm: {
@@ -689,16 +693,29 @@ const DATA_CREDITS =
     'provided under COPERNICUS by the European Union and ESA; all rights reserved. ' +
     'Some names © OpenStreetMap contributors, ODbL';
 
+// The site's Freemap app token, from the page (core/base.html), or '' where none is set.
+function freemapToken() {
+    const meta = typeof document !== 'undefined' && document.querySelector('meta[name="freemap-token"]');
+    return (meta && meta.content) || '';
+}
+
+// A tile's URL with the token added where the base map needs one at that zoom.
+function tokenedTileUrl(base, src, z, token) {
+    if (!base.token || !token || z < base.token.fromZoom) return src;
+    return src + (src.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
+}
+
 // The tile source for a key of BASE_MAPS. The referrer goes along as the origin: Freemap and
 // the OpenStreetMap tile servers both want to know which site is asking.
 function baseSource(key) {
     const base = BASE_MAPS[key] || BASE_MAPS[MAP_DEFAULTS.base];
+    const token = base.token ? freemapToken() : '';
     return new ol.source.XYZ({
         url: base.url,
-        maxZoom: base.maxZoom,
+        maxZoom: token ? base.token.maxZoom : base.maxZoom,
         tileLoadFunction: function(imageTile, src) {
             imageTile.getImage().referrerPolicy = 'origin';
-            imageTile.getImage().src = src;
+            imageTile.getImage().src = tokenedTileUrl(base, src, imageTile.getTileCoord()[0], token);
         },
         attributions: base.attributions,
     });

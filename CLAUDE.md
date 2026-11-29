@@ -136,7 +136,8 @@ Changesets are data, not code: they are not committed (`lidar/changesets/` ignor
 but kept in `/mnt/data/treeline/products/` and copied to amos's `lidar/changesets/` with scp.
 
 `.env` (not committed) must define: `SECRET_KEY`, `DB_PASSWORD`, `DEBUG`, `ALLOWED_HOSTS`,
-`INTERNAL_IPS`, `EMAIL_PASSWORD`. The database is PostGIS, name `treeline`, user `kvik`,
+`INTERNAL_IPS`, `EMAIL_PASSWORD`; optionally `FREEMAP_TOKEN` (a Freemap app token: its outdoor tiles at
+zoom 19 and closer need it, and without one the map stops at 18). The database is PostGIS, name `treeline`, user `kvik`,
 localhost — see `treeline/settings.py`. `db_import.sh` pulls the SQL dump from a remote host
 `amos` over `scp`, so it only works on the maintainer's machine.
 
