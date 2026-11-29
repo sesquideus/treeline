@@ -62,6 +62,10 @@ class MountainListView(CachedPageMixin, OrderableListView):
             .with_horizon_parent()
             .with_countries()
             .with_full_name()
+            # the countries of every peak a row refers to: shown where they differ from the row's own
+            .prefetch_related('key_col__point__countries', 'prominence_parent__point__countries',
+                              'isolation_parent__point__countries', 'slope_parent__point__countries',
+                              'horizon_parent__point__countries')
         )
 
         data = getattr(self.filter_form, 'cleaned_data', {})

@@ -42,7 +42,7 @@
                     </td>
                     <td class="link"> {% object_link mountain 'mountain' 'name' %} </td>
                     <td class="altitude">{{ mountain.point.altitude|altitude }}</td>
-                    <td class="link">{% object_link mountain.key_col 'col' attr='name' %}</td>
+                    <td class="link">{% object_link mountain.key_col 'col' attr='name' %}{{ mountain.key_col|foreign_flags:mountain }}</td>
                     <td class="altitude">{{ mountain.key_col.point.altitude|altitude }}</td>
                     <td class="distance">{{ mountain.distance_to_key_col.m|distance }}</td>
                     <td class="slope" style="color: {{ mountain.slope_to_key_col|slope_colour }};">{{ mountain.slope_to_key_col|slope }}</td>
@@ -52,19 +52,19 @@
                         {{ mountain.prominence|altitude }}
                     </td>
                     <td class="number">{{ mountain.dominance|floatformat:3 }}</td>
-                    <td class="link">{% object_link mountain.prominence_parent 'mountain' attr='name' %}</td>
+                    <td class="link">{% object_link mountain.prominence_parent 'mountain' attr='name' %}{{ mountain.prominence_parent|foreign_flags:mountain }}</td>
                     <td class="altitude">{{ mountain.prominence_parent.point.altitude|altitude }}</td>
                     <td class="distance">{{ mountain.distance_to_parent.m|distance }}</td>
 
                     <td class="distance">{{ mountain.isolation.m|distance }}</td>
-                    <td class="link">{% object_link mountain.isolation_parent 'mountain' attr='name' %}</td>
+                    <td class="link">{% object_link mountain.isolation_parent 'mountain' attr='name' %}{{ mountain.isolation_parent|foreign_flags:mountain }}</td>
                     <td class="slope" style="color: {{ mountain.slope|slope_colour }};">{{ mountain.slope|slope }}</td>
-                    <td class="link">{% object_link mountain.slope_parent 'mountain' attr='name' %}</td>
+                    <td class="link">{% object_link mountain.slope_parent 'mountain' attr='name' %}{{ mountain.slope_parent|foreign_flags:mountain }}</td>
                     <td class="distance">{{ mountain.dd.m|distance }}</td>
                     <td class="altitude">{{ mountain.dh|diff_altitude }}</td>
                     <td class="angle" style="color: {{ mountain.angle|angle_colour }};">{{ mountain.angle|angle_above_horizon }}</td>
                     <td class="link">
-                        {% if mountain.horizon_parent %}{% object_link mountain.horizon_parent 'mountain' attr='name' %}
+                        {% if mountain.horizon_parent %}{% object_link mountain.horizon_parent 'mountain' attr='name' %}{{ mountain.horizon_parent|foreign_flags:mountain }}
                         {% elif mountain.horizon_computed %}<span class="parent-none" title="Computed: no summit rises above its horizon">none</span>
                         {% else %}<span class="parent-unknown" title="Not computed yet">?</span>{% endif %}
                     </td>
