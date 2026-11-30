@@ -1,5 +1,5 @@
 """
-Slovakia, Czechia, Poland, Austria and Germany as one terrain for the catchment engine: each country's lidar
+Slovakia, Czechia, Poland, Austria, Germany and the Alps (Switzerland, France, Slovenia, Italy) as one terrain for the catchment engine: each country's lidar
 on one grid (ETRS89-LAEA, EPSG:3035), in one height system (EGM2008), the 1″ model (GEDTM30; FABDEM
 with TREELINE_MODEL=fabdem) wherever none of them has data (beyond the four, and Polish sheets not yet
 downloaded). The model keeps the key `FABDEM` in --sources.
@@ -38,6 +38,10 @@ Sources, the first with data wins a cell:
             Austria heights (EPSG:9274); from `ALS_AT/download.sh`
   Germany   the states' DGM1, 1 m tiles in UTM 32N/33N, DHHN2016 (EPSG:7837), int cm in intcm/DE/<state>,
             found through their tile indexes (`tileindex.py`); Thuringia not yet downloaded
+  Alps      found through their tile indexes like Germany's, finest first (`sources.priority`):
+            Switzerland swissALTI3D 0.5 m (LN02, EPSG:5728), France LiDAR HD MNT 0.5 m (NGF-IGN69, EPSG:5720),
+            Slovenia LSS DMR1 1 m (SVS2000, EPSG:5779), Italy's regions and MASE (0.5–5 m) in Italian
+            orthometric heights, which no free grid converts: taken as given (EGM2008 within decimetres)
   GEDTM30   1″ (about 30 m), EGM2008, bilinear: what a top resting on it reports is flagged
 
 The lidar is resampled by its nearest cell, so a summit keeps its height. Each country's heights are
@@ -57,6 +61,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from data import path  # noqa: E402
+import sources as _sources  # noqa: E402
 from catchments import (ARC, MODEL, THRESHOLD, despike, heights, model_name, model_tile, run_store,  # noqa: E402
                         walk, walk_line, walk_settled)
 
@@ -66,17 +71,25 @@ CZ = path('intcm', 'CZ', env='TREELINE_DMR5G')
 PL = path('intcm', 'PL', 'KRON86', 'tiles', env='TREELINE_NMT_PL')
 PLE = path('intcm', 'PL', 'EVRF', env='TREELINE_NMT_PL_EVRF')
 AT = path('intcm', 'AT', env='TREELINE_ALS_AT')
-#: each source's height system, as PROJ knows it (heights relative to these become EGM2008)
+#: the Alpine sources, found through their tile indexes (`tileindex.py`) under their `sources.py` keys, each
+#: with its code in the output; the reader takes them after Germany, finest first (`sources.priority`)
+CODES = {'CH': 8, 'FR': 9, 'SI': 10, 'IT-MASE05': 11, 'IT-TN': 12, 'IT-FVG': 13, 'IT-MASE': 14, 'IT-VDA': 15,
+         'IT-BZ': 16, 'IT-LOM': 17}
+INDEXED = tuple(sorted(CODES, key=_sources.priority))
+#: each source's height system, as PROJ knows it (heights relative to these become EGM2008); None: no free
+#: grid converts it (Italy's orthometric heights), and the flood takes its heights as given (the user, 2026-11-29)
 HEIGHTS = {'SK': 'EPSG:4937', 'CZ': 'EPSG:4258+8357', 'PL': 'EPSG:4258+9650',   # PL: Baltic 1986 (KRON86)
            'PLE': 'EPSG:4258+9651',                                               # PLE: EVRF2007-PL
            'AT': 'EPSG:4258+9274',                                                # AT: EVRF2000 Austria
-           'DE': 'EPSG:4258+7837'}                                                # DE: DHHN2016
+           'DE': 'EPSG:4258+7837',                                                # DE: DHHN2016
+           **{k: _sources.BY_KEY[k]['heights'] for k in INDEXED}}                 # CH LN02, FR IGN69, SI SVS2000
 #: code 4 is the 1″ model beyond the lidar (its key stays 'FABDEM' in --sources and ORDER, whichever model it is)
 MODEL_LABEL = 'GEDTM30' if MODEL == 'gedtm30' else 'FABDEM'
 NAMES = {0: 'no data', 1: 'DMR 5.0 (SK)', 2: 'DMR 5G (CZ)', 3: 'NMT KRON86 (PL)', 4: MODEL_LABEL, 5: 'NMT EVRF2007 (PL)',
-         6: 'ALS-DGM (AT)', 7: 'DGM1 (DE)'}
+         6: 'ALS-DGM (AT)', 7: 'DGM1 (DE)',
+         **{c: f'{_sources.BY_KEY[k]["label"]} ({_sources.BY_KEY[k]["country"]})' for k, c in CODES.items()}}
 AT_TILE = 50000
-ALL_SOURCES = ('SK', 'CZ', 'PLE', 'PL', 'AT', 'DE', 'FABDEM')
+ALL_SOURCES = ('SK', 'CZ', 'PLE', 'PL', 'AT', 'DE') + INDEXED + ('FABDEM',)
 SOURCES = set(ALL_SOURCES)      # what the reader uses (set by main before the workers fork)
 #: islands of data smaller than this (cells) are dropped: slivers at the edge of a source's data,
 #: which without FABDEM around them would each be a top of its own. A window is read this many
@@ -122,12 +135,23 @@ def evrf_sheets():
 def de_tiles():
     """ Germany's state DGM1s (every `DE-*` source with a tile index, `tileindex.py`): each file's
     extent in EPSG:3035 from its index rows, bucketed by 10 km cell: {(xk, yk): [(x0, y0, x1, y1, path)]}. """
+    return index_cells([s['key'] for s in _sources.SOURCES if s['key'].startswith('DE-')])
+
+
+def indexed_tiles():
+    """ The Alpine sources' files, as `de_tiles` gives Germany's: {key: {(xk, yk): [(x0, y0, x1, y1, path)]}}. """
+    return {k: index_cells([k]) for k in INDEXED}
+
+
+def index_cells(keys):
+    """ The files of the sources `keys` with data, by their tile indexes (sources without one have none):
+    each file's extent in EPSG:3035 from its index rows, bucketed by 10 km cell. """
     import sqlite3
-    import sources as _sources
     import tileindex
     cells = {}
-    for s in _sources.SOURCES:
-        if not s['key'].startswith('DE-') or not os.path.exists(tileindex.db_path(s['key'])):
+    for key in keys:
+        s = _sources.BY_KEY[key]
+        if not os.path.exists(tileindex.db_path(s['key'])):
             continue
         root = _sources.folder(s)
         con = sqlite3.connect(tileindex.db_path(s['key']))
@@ -166,10 +190,38 @@ def _state():
             to_ll=Transformer.from_crs(CRS, 'EPSG:4326', always_xy=True),
             to_cz=Transformer.from_crs(CRS, 'EPSG:3045', always_xy=True),
             to_pl=Transformer.from_crs(CRS, 'EPSG:2180', always_xy=True),
-            egm={k: Transformer.from_crs(v, 'EPSG:4326+3855', always_xy=True, allow_ballpark=False)
+            egm={k: Transformer.from_crs(v, 'EPSG:4326+3855', always_xy=True, allow_ballpark=False) if v else AsGiven()
                  for k, v in HEIGHTS.items()},
-            evrf=evrf_sheets(), de=de_tiles())
+            evrf=evrf_sheets(), de=de_tiles(), idx=indexed_tiles())
     return _STATE[pid]
+
+
+class AsGiven:
+    """ In place of a transformer for heights no free grid carries to EGM2008: they stay as they are
+    (`correction` 0), as the database takes an altitude whose datum does not convert. """
+
+    def transform(self, x, y, z):
+        return x, y, np.asarray(z, dtype=np.float64)
+
+
+def height_system(source):
+    """ What carries `source`'s heights to EGM2008, as the store keys a tile by: the CRS, and the PROJ
+    grids its transformation uses with their sizes (a grid added for another country changes nothing). """
+    if source == 'FABDEM':
+        return f'{MODEL} EGM2008'
+    crs = HEIGHTS.get(source)
+    if not crs:
+        return 'as given'
+    from pyproj import Transformer
+    from pyproj.datadir import get_data_dir, get_user_data_dir
+    t = Transformer.from_crs(crs, 'EPSG:4326+3855', always_xy=True, allow_ballpark=False)
+    names = sorted({g.short_name for o in (t.operations or [t]) for g in getattr(o, 'grids', [])})
+    out = [crs]
+    for g in names:
+        f = next((os.path.join(d, g) for d in (get_user_data_dir(), get_data_dir())
+                  if os.path.exists(os.path.join(d, g))), None)
+        out.append(f'{g} {os.path.getsize(f) if f else "-"}')
+    return ' '.join(out)
 
 
 def correction(st, source, x0, y0, res, h, w, step=500.0):
@@ -254,7 +306,8 @@ def drop_islands(z, size=None):
 
 #: the reader's order: the first source with data wins a cell (code, name, resampling)
 ORDER = ((1, 'SK', 'nearest'), (2, 'CZ', 'nearest'), (5, 'PLE', 'nearest'), (3, 'PL', 'nearest'),
-         (6, 'AT', 'nearest'), (7, 'DE', 'nearest'), (4, 'FABDEM', 'bilinear'))
+         (6, 'AT', 'nearest'), (7, 'DE', 'nearest')) + tuple((CODES[k], k, 'nearest') for k in INDEXED) + \
+        ((4, 'FABDEM', 'bilinear'),)
 
 
 def files(st, source, bounds):
@@ -307,14 +360,10 @@ def files(st, source, bounds):
                     out.append((f, None))
     elif source == 'DE' and st['de']:
         # the German states' tiles (1 or 2 km, UTM 32N or 33N), found by their extent in EPSG:3035
-        seen = set()
-        for xk in range(int(bounds[0] // 10000), int(bounds[2] // 10000) + 1):
-            for yk in range(int(bounds[1] // 10000), int(bounds[3] // 10000) + 1):
-                for x0, y0, x1, y1, f in st['de'].get((xk, yk), ()):
-                    if f in seen or x1 < bounds[0] or x0 > bounds[2] or y1 < bounds[1] or y0 > bounds[3]:
-                        continue
-                    seen.add(f)
-                    out.append((f, None))
+        out += [(f, None) for f in in_cells(st['de'], bounds)]
+    elif source in INDEXED and st['idx'].get(source):
+        # the Alpine sources (CH, FR, SI 1 km tiles; Italy's regions, a mosaic to 0.01° tiles), likewise
+        out += [(f, None) for f in in_cells(st['idx'][source], bounds)]
     elif source == 'FABDEM':
         # the 1″ model's 1° tiles (GEDTM30 in int cm, or FABDEM in 10° zips); a degree of sea has none
         # (the reader skips what fails to open)
@@ -322,6 +371,20 @@ def files(st, source, bounds):
         for la in range(math.floor(min(lat)), math.floor(max(lat)) + 1):
             for lo in range(math.floor(min(lon)), math.floor(max(lon)) + 1):
                 out.append((model_tile(la, lo), None if MODEL == 'gedtm30' else -9999))
+    return out
+
+
+def in_cells(cells, bounds):
+    """ The files of `cells` (as `index_cells` buckets them) whose extent meets `bounds` (EPSG:3035), each once,
+    in the order they are listed. """
+    seen, out = set(), []
+    for xk in range(int(bounds[0] // 10000), int(bounds[2] // 10000) + 1):
+        for yk in range(int(bounds[1] // 10000), int(bounds[3] // 10000) + 1):
+            for x0, y0, x1, y1, f in cells.get((xk, yk), ()):
+                if f in seen or x1 < bounds[0] or x0 > bounds[2] or y1 < bounds[1] or y0 > bounds[3]:
+                    continue
+                seen.add(f)
+                out.append(f)
     return out
 
 
@@ -451,8 +514,10 @@ def sources_at(xs, ys):
                 if h:
                     out[i] = code
                     todo[i] = False
-    if todo.any() and 'DE' in SOURCES:
-        cells = de_tiles()
+    for code, source, cells in [(7, 'DE', de_tiles)] + [(CODES[k], k, lambda k=k: index_cells([k])) for k in INDEXED]:
+        if not todo.any() or source not in SOURCES:
+            continue
+        cells = cells()
         for i in np.flatnonzero(todo):
             for x0, y0, x1, y1, f in cells.get((int(xs[i] // 10000), int(ys[i] // 10000)), ()):
                 if x0 <= xs[i] <= x1 and y0 <= ys[i] <= y1:
@@ -460,7 +525,7 @@ def sources_at(xs, ys):
                         px, py = Transformer.from_crs(CRS, d.crs, always_xy=True).transform(xs[i], ys[i])
                         v = heights(d, next(d.sample([(px, py)], masked=False)))
                     if ok(v, None)[0]:
-                        out[i] = 7
+                        out[i] = code
                         todo[i] = False
                         break
     return out
@@ -500,15 +565,20 @@ def fingerprinter(x0, y0, res):
     def fingerprint(a, b, c, e):
         if not st:                  # what `files` needs, without opening a raster in this process
             from pyproj import Transformer
-            st.update(sk_bounds=_sk_bounds(), evrf=evrf_sheets(), de=de_tiles(),
+            st.update(sk_bounds=_sk_bounds(), evrf=evrf_sheets(), de=de_tiles(), idx=indexed_tiles(),
                       to_ll=Transformer.from_crs(CRS, 'EPSG:4326', always_xy=True),
                       to_cz=Transformer.from_crs(CRS, 'EPSG:3045', always_xy=True),
-                      to_pl=Transformer.from_crs(CRS, 'EPSG:2180', always_xy=True))
+                      to_pl=Transformer.from_crs(CRS, 'EPSG:2180', always_xy=True),
+                      systems={s: height_system(s) for _, s, _ in ORDER})
         bounds = (x0 + (c - m) * res, y0 - (b + m) * res, x0 + (e + m) * res, y0 - (a - m) * res)
         parts = []
-        for code, source, _ in ORDER:
+        # in the reader's order, each source the window reads: how (resampling, height system), then its files
+        for code, source, resampling in ORDER:
             if source in SOURCES:
-                parts += [f'{source} {_stat(f)}' for f, _ in files(st, source, bounds)]
+                fs = files(st, source, bounds)
+                if fs:
+                    parts.append(f'{source} {code} {resampling} {st["systems"][source]}')
+                    parts += [f'{source} {_stat(f)}' for f, _ in fs]
         return '\n'.join(parts) if parts else None
     return fingerprint
 
@@ -530,16 +600,32 @@ def grid_fingerprinter(root, x0, y0):
     return fingerprint
 
 
+def code_fingerprint():
+    """ What decides every tile's cells besides its sources: how a window is read, warped, corrected,
+    cleaned, and the GDAL and PROJ that do it. Which sources a tile reads, in what order, with which
+    height system and grids, is in its own fingerprint (`fingerprinter`), so that adding a source, or a
+    PROJ grid for another country, changes only the tiles it reaches. """
+    import hashlib
+    import inspect
+    import pyproj
+    import rasterio
+    import catchments
+    parts = [inspect.getsource(f) for f in (reader, _warp, _warp_into, correction, drop_islands, AsGiven,
+                                            catchments.despike, catchments.heights)]
+    parts += [repr(v) for v in (ISLAND, CRS, catchments.SPIKE, catchments.MODEL, rasterio.__gdal_version__,
+                                pyproj.proj_version_str)]
+    return hashlib.sha256('\n'.join(parts).encode()).hexdigest()[:16]
+
+
 def salt(res, grid_dir=None):
-    """ What else decides a tile: the reader's code and settings, GDAL, PROJ and its grids. """
+    """ What else decides a tile: the reader's code (`code_fingerprint`) and the resolution. Before
+    2026-11-30 it also hashed the source list and every PROJ grid on the machine, so a new country
+    re-flooded everything: blocks stored before then are not found by this one. """
     import inspect
     import joint_grid
     if grid_dir:
         return f'grid {res!r} ' + inspect.getsource(joint_grid.window)
-    from pyproj.datadir import get_user_data_dir
-    d = get_user_data_dir()
-    grids = sorted(f'{f} {os.path.getsize(os.path.join(d, f))}' for f in os.listdir(d)) if os.path.isdir(d) else []
-    return f'{joint_grid.code_fingerprint()} {res!r} {grids}'      # the sources: in each tile's files
+    return f'v2 {code_fingerprint()} {res!r}'
 
 
 def grid(s, n, w, e, res):
@@ -654,8 +740,9 @@ def main():
               settled=int((~rec['border']).sum()), parent_proven=int(proven.sum()), store=a.store, box=a.bbox,
               line_cutoff=a.line_cutoff, crs=CRS, res=a.res,
               sources=sorted(SOURCES), grid=a.grid,
-              source=f'DMR 5.0 (SK), DMR 5G (CZ), NMT (PL), ALS-DGM (AT, BEV), {model_name()} beyond them; '
-                     'heights EGM2008')
+              source=', '.join(NAMES[c] for c, k, _ in ORDER if k in SOURCES and c != 4) +
+                     (f', {model_name()} beyond them' if 'FABDEM' in SOURCES else '') +
+                     '; heights EGM2008' + (', Italy\'s as given' if SOURCES & {k for k in INDEXED if not HEIGHTS[k]} else ''))
     with open(a.out, 'w') as f:
         json.dump(dict(stats=st, summits=res), f)
     if a.grid:

@@ -80,7 +80,8 @@ builds every path from it, so moving the data means setting that variable, not e
 source's own variable, e.g. `TREELINE_DMR5`, still overrides its one path). The integer-cm copies
 are in `intcm/<country>/`, apart from the originals: `SK/dmr5_etrs89.tif` (46 GB), `CZ/`, `AT/`,
 `PL/EVRF/` (sheets + index.json), `PL/KRON86/tiles/` and `DE/<state>/` (found through the tile
-indexes), which `joint.py` reads; `CH/`, `IT/<region>/`, `SI/`, which it does not read yet. Each downloaded country keeps its
+indexes), and the Alpine `CH/`, `FR/`, `SI/`, `IT/<region>/` (tile indexes too; Italy's heights as given, no free grid
+converts them), which `joint.py` reads. Each downloaded country keeps its
 downloader beside its tiles. Readers take heights through `catchments.heights()`, which applies
 the scale; the older tools that read raw values (`prominence.py` and what imports its `SOURCE`)
 read `intcm/SK/dmr5_etrs89_m.vrt`, the Slovak copy as float metres. `lidar/coverage_map.py` maps
@@ -88,8 +89,8 @@ which source covers what (`coverage/`). `lidar/joint_grid.py` builds the joint t
 (`joint.py --grid DIR`) and extends a built grid with more sources (`extend`).
 
 `joint.py` runs grow: tiles sit in one EPSG:3035 frame over Europe, and every tile and merged
-block is kept in `$TREELINE_DATA/store/joint` (`--store`) under a hash of its files, the code
-and the threshold (`catchments.run_store`). Adding a country or widening the box floods only the
+block is kept in `$TREELINE_DATA/store/joint` (`--store`) under a hash of its files (with each source's
+height system and PROJ grids), the reader's code and the threshold (`catchments.run_store`). Adding a country or widening the box floods only the
 tiles the new files reach; a run cut off resumes. Each top in the output is `border` (its key col
 may still change with data beyond the edge) or settled, and `parent_proven` says its parent cannot
 change either (`catchments.walk_settled`). `catchments.py store-gc STORE [--delete]` drops blocks

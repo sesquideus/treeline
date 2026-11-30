@@ -91,8 +91,11 @@ def data_fingerprint(source):
     """ The files a source has now (names, sizes, modification times), hashed: a source still
     downloading or replaced since a build changes it. """
     import hashlib
-    root = {'SK': joint.SK, 'CZ': joint.CZ, 'PL': joint.PL, 'PLE': joint.PLE, 'AT': joint.AT,
-            'FABDEM': joint.model_root()}[source]
+    roots = {'SK': joint.SK, 'CZ': joint.CZ, 'PL': joint.PL, 'PLE': joint.PLE, 'AT': joint.AT,
+             'FABDEM': joint.model_root()}
+    if source not in roots:         # Germany's states and the Alpine sources are read through tile indexes
+        raise SystemExit(f'joint_grid.py does not build {source} yet: run joint.py without --grid')
+    root = roots[source]
     h = hashlib.sha256()
     if os.path.isfile(root):
         paths = [root]

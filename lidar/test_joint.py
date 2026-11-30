@@ -1,0 +1,74 @@
+"""
+`joint.py`'s reader bookkeeping: which sources it takes in what order, how it finds indexed files, the heights
+it takes as given, and what keys a stored tile (a new source or grid must not re-key the tiles it does not reach).
+
+    uv run --group lidar python -m unittest lidar/test_joint.py
+"""
+import os
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import joint  # noqa: E402
+
+
+class OrderTests(unittest.TestCase):
+    def test_every_source_read_once_with_its_own_code_and_name(self):
+        codes = [c for c, _, _ in joint.ORDER]
+        keys = [k for _, k, _ in joint.ORDER]
+        self.assertEqual(len(codes), len(set(codes)))
+        self.assertEqual(sorted(keys), sorted(joint.ALL_SOURCES))
+        for c in codes:
+            self.assertIn(c, joint.NAMES)
+        self.assertEqual(len(set(joint.NAMES.values())), len(joint.NAMES))
+
+    def test_the_model_comes_last_and_the_alps_after_germany_finest_first(self):
+        keys = [k for _, k, _ in joint.ORDER]
+        self.assertEqual(keys[-1], 'FABDEM')
+        alps = keys[keys.index('DE') + 1:-1]
+        self.assertEqual(tuple(alps), joint.INDEXED)
+        res = [joint._sources.BY_KEY[k]['res'] for k in alps]
+        self.assertEqual(res, sorted(res))
+
+    def test_italy_is_taken_as_given_the_others_convert(self):
+        for k in joint.INDEXED:
+            self.assertEqual(joint.HEIGHTS[k] is None, k.startswith('IT-'), k)
+
+
+class CellsTests(unittest.TestCase):
+    def test_files_meeting_the_window_each_once_in_order(self):
+        a, b, c = (0, 0, 15000, 5000, 'a'), (12000, 0, 13000, 1000, 'b'), (30000, 0, 31000, 1000, 'c')
+        cells = {(0, 0): [a], (1, 0): [a, b], (3, 0): [c]}
+        self.assertEqual(joint.in_cells(cells, (11000, 0, 14000, 900)), ['a', 'b'])
+        self.assertEqual(joint.in_cells(cells, (13500, 0, 14000, 900)), ['a'])
+        self.assertEqual(joint.in_cells(cells, (20000, 0, 25000, 900)), [])
+
+
+class AsGivenTests(unittest.TestCase):
+    def test_no_correction_where_no_grid_converts(self):
+        from pyproj import Transformer
+        st = dict(to_ll=Transformer.from_crs(joint.CRS, 'EPSG:4326', always_xy=True), egm={'IT-X': joint.AsGiven()})
+        corr = joint.correction(st, 'IT-X', 4200000.0, 2600000.0, 1.0, 40, 30)
+        self.assertEqual(corr.shape, (40, 30))
+        self.assertTrue(np.all(corr == 0))
+
+
+class StoreKeyTests(unittest.TestCase):
+    def test_a_source_is_keyed_by_its_own_grids_only(self):
+        at, si = joint.height_system('AT'), joint.height_system('SI')
+        self.assertTrue(at.startswith('EPSG:4258+9274'))
+        self.assertNotIn('si_gurs', at)
+        self.assertEqual(joint.height_system('IT-VDA'), 'as given')
+        self.assertTrue(si.startswith('EPSG:4765+5779'))
+
+    def test_the_salt_lists_no_sources_nor_grids(self):
+        s = joint.salt(1.0)
+        self.assertTrue(s.startswith('v2 '))
+        self.assertNotIn('.tif', s)
+        self.assertEqual(s, joint.salt(1.0))
+
+
+if __name__ == '__main__':
+    unittest.main()

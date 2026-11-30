@@ -100,7 +100,20 @@ MODEL = {'GEDTM30', 'FABDEM'}
 DATASET = {'DMR 5.0 (SK)': 'DMR 5.0', 'DMR 5G (CZ)': 'DMR 5G (ČÚZK)', 'ALS-DGM (AT)': 'ALS-DGM (BEV)',
            'NMT EVRF2007 (PL)': 'NMT EVRF2007 (PL)', 'NMT KRON86 (PL)': 'NMT KRON86 (older) (PL)',
            'GEDTM30': MODEL_DATASET}
-LANG = {'sk': 'sk', 'cz': 'cs', 'at': 'de', 'pl': 'pl', 'de': 'de'}
+LANG = {'sk': 'sk', 'cz': 'cs', 'at': 'de', 'pl': 'pl', 'de': 'de', 'fr': 'fr', 'it': 'it', 'si': 'sl', 'ch': 'de'}
+# The Alpine sources (`joint.INDEXED`): each labelled as `joint.NAMES` has it, its points named after it.
+import joint as _joint  # noqa: E402
+for _k, _c in _joint.CODES.items():
+    COUNTRY[_joint.NAMES[_c]] = _joint._sources.BY_KEY[_k]['country'].lower()
+    DATASET[_joint.NAMES[_c]] = _joint.NAMES[_c]
+AUTO |= {_joint.NAMES[_c] for _c in _joint.CODES.values()}
+# Italy's lidar is in Italian orthometric heights (Genova 1942; ITALGEO2005 and South Tyrol's geoid realise it),
+# which no free grid carries to EGM2008: its points keep their heights in it, as given (the user, 2026-11-29), and
+# the database compares them unconverted (NamedPoint.height = altitude where the datum does not convert).
+IT_DATUM = dict(code='IT-Genova1942', name='Italian orthometric heights (Genova 1942)', crs='EPSG:4258+5214',
+                kind='orthometric', notes='Tide gauge of Genoa, 1942; ITALGEO2005 (Trentino) and the provincial '
+                'geoid (South Tyrol) realise it. No free PROJ grid converts it: heights in it are compared as given.')
+AS_GIVEN = {_joint.NAMES[_joint.CODES[k]] for k in _joint.INDEXED if not _joint.HEIGHTS[k]}
 
 run = json.load(open(os.environ['RUN']))
 # named peaks from OpenStreetMap (`osm_peaks.py`): Slovakia's, and those beside it in $TREELINE_DATA/osm
@@ -131,6 +144,8 @@ def height(lat, lon, h, countries, source):
     Slovakia and Czechia and on their borders, PL-EVRF2007 on the Polish data, else EGM2008.
     (None, None) where the national grid does not reach.
     """
+    if source in AS_GIVEN:          # Italy's: the flood took them as given, and so they stay
+        return round(h, 2), IT_DATUM['code']
     try:
         if {'sk', 'cz'} & set(countries):
             return round(to_bpv.transform(lon, lat, h, errcheck=True)[2], 2), 'Bpv'
@@ -669,6 +684,8 @@ print(f'  {ties} ties with the parent broken (1 cm lower)')
 
 ordered = sorted(new.values(), key=lambda e: -e['prominence'])
 meta = dict(sources=dict(lidar=JOINT, names='OpenStreetMap'))
+if any(t['source'] in AS_GIVEN or t.get('col_source') in AS_GIVEN for t in tops):
+    meta['reference'] = dict(datums=[IT_DATUM])
 json.dump(dict(meta, summits=ordered), open(os.path.join(D, 'changeset-summits.json'), 'w'), indent=1, ensure_ascii=False)
 json.dump(dict(meta, points=points, relinks=relinks), open(os.path.join(D, 'changeset-fixes.json'), 'w'),
           indent=1, ensure_ascii=False)
