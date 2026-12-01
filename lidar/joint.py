@@ -62,8 +62,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from data import path  # noqa: E402
 import sources as _sources  # noqa: E402
-from catchments import (ARC, MODEL, THRESHOLD, despike, heights, model_name, model_tile, run_store,  # noqa: E402
-                        walk, walk_line, walk_settled)
+from catchments import (ARC, MODEL, NO_DATA, THRESHOLD, despike, heights, model_name, model_tile,  # noqa: E402
+                        run_store, walk, walk_line, walk_settled)
 
 CRS = 'EPSG:3035'
 SK = path('intcm', 'SK', 'dmr5_etrs89.tif', env='TREELINE_DMR5')     # compact.py copies: int cm
@@ -95,6 +95,12 @@ SOURCES = set(ALL_SOURCES)      # what the reader uses (set by main before the w
 #: which without FABDEM around them would each be a top of its own. A window is read this many
 #: cells wider all round to judge them, so every window decides each island alike.
 ISLAND = 200
+#: Copernicus GLO-30's water-body masks (1″, 1° tiles; class 1 the ocean), copied to the SSD: where the sea is.
+#: Heights are taken at face value, the ground below sea level included (the polders); a cell of the ocean
+#: there is the sea if the lidar has it below TIDE (tidal flats, and beaches its 30 m cells take in), and
+#: always where the model fills in.
+WBM = path('wbm', env='TREELINE_WBM')
+TIDE = 5.0
 
 
 def model_root():
@@ -287,6 +293,40 @@ def _warp_into(src_ds, part, dst_transform, resampling, nodata=None):
     view[hole] = sub[hole]
 
 
+def wbm_tile(lat, lon):
+    return os.path.join(WBM, f'Copernicus_DSM_COG_10_{"N" if lat >= 0 else "S"}{abs(lat):02d}_00_'
+                             f'{"E" if lon >= 0 else "W"}{abs(lon):03d}_00_WBM.tif')
+
+
+def degrees(st, bounds):
+    """ The 1° tiles (lat, lon of the south-west corner) a window (x0, y0, x1, y1 in EPSG:3035) meets. """
+    x0, y0, x1, y1 = bounds
+    xs = [x0, (x0 + x1) / 2, x1] * 3
+    ys = [y0] * 3 + [(y0 + y1) / 2] * 3 + [y1] * 3
+    lon, lat = st['to_ll'].transform(xs, ys)
+    return [(la, lo) for la in range(math.floor(min(lat) - 0.01), math.floor(max(lat) + 0.01) + 1)
+            for lo in range(math.floor(min(lon) - 0.01), math.floor(max(lon) + 0.01) + 1)]
+
+
+def ocean(st, bounds, tr, h, w):
+    """ Where Copernicus's water-body mask has the ocean (class 1) on the window (`tr`, h × w), nearest cell;
+    a degree with no tile is open ocean. """
+    import rasterio
+    from rasterio.transform import from_origin
+    from rasterio.warp import Resampling, reproject
+    out = np.full((h, w), 255, np.uint8)
+    for la, lo in degrees(st, bounds):
+        f = wbm_tile(la, lo)
+        if os.path.exists(f):
+            with rasterio.open(f) as d:
+                src, src_tr = d.read(1), d.transform
+        else:
+            src, src_tr = np.ones((360, 360), np.uint8), from_origin(lo, la + 1, 1 / 360, 1 / 360)
+        reproject(src, out, src_transform=src_tr, src_crs='EPSG:4326', dst_transform=tr, dst_crs=CRS,
+                  resampling=Resampling.nearest, src_nodata=255, dst_nodata=255, init_dest_nodata=False)
+    return out == 1
+
+
 def drop_islands(z, size=None):
     """ Set to NaN, in place, every island of data (8-connected) of fewer than `size` cells that
     does not touch the window's edge. """
@@ -435,16 +475,22 @@ def reader(x0, y0, res):
                         continue
                     raise
             fill(part, code, None if source == 'FABDEM' else source)
+        # the sea: the ocean's cells the lidar has low (tidal flats), and the model's
+        low = np.isfinite(z) & ((z <= TIDE) | (src == 4))
+        if low.any():
+            sea = low & ocean(st, bounds, tr, h, w)
+            z[sea] = np.nan
+            src[sea] = 0
         drop_islands(z)
         z = z[ISLAND:-ISLAND, ISLAND:-ISLAND]
-        z[np.isnan(z)] = 0
+        z[np.isnan(z)] = NO_DATA
         z, n = despike(z)
         z = np.ascontiguousarray(z[1:-1, 1:-1])
         if not with_src:
             return z
         # which source each cell came from, 0 where the islands or the spike filter left none
         s = np.ascontiguousarray(src[m:-m, m:-m])
-        s[z <= 0] = 0
+        s[z <= NO_DATA] = 0
         return z, s
     return read
 
@@ -579,7 +625,10 @@ def fingerprinter(x0, y0, res):
                 if fs:
                     parts.append(f'{source} {code} {resampling} {st["systems"][source]}')
                     parts += [f'{source} {_stat(f)}' for f, _ in fs]
-        return '\n'.join(parts) if parts else None
+        if not parts:
+            return None
+        parts += [f'sea {_stat(wbm_tile(la, lo))}' for la, lo in degrees(st, bounds)]
+        return '\n'.join(parts)
     return fingerprint
 
 
@@ -610,9 +659,9 @@ def code_fingerprint():
     import pyproj
     import rasterio
     import catchments
-    parts = [inspect.getsource(f) for f in (reader, _warp, _warp_into, correction, drop_islands, AsGiven,
-                                            catchments.despike, catchments.heights)]
-    parts += [repr(v) for v in (ISLAND, CRS, catchments.SPIKE, catchments.MODEL, rasterio.__gdal_version__,
+    parts = [inspect.getsource(f) for f in (reader, _warp, _warp_into, correction, drop_islands, AsGiven, ocean,
+                                            degrees, catchments.despike, catchments.heights)]
+    parts += [repr(v) for v in (ISLAND, CRS, catchments.SPIKE, catchments.MODEL, NO_DATA, TIDE, rasterio.__gdal_version__,
                                 pyproj.proj_version_str)]
     return hashlib.sha256('\n'.join(parts).encode()).hexdigest()[:16]
 

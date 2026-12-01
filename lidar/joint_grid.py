@@ -46,6 +46,7 @@ import zlib
 import numpy as np
 
 import joint
+from catchments import NO_DATA
 from compact import NODATA, quantize
 
 BLOCK = 4000                    # cells (= metres at 1 m) a side
@@ -154,7 +155,7 @@ def _block(args):
     read = joint.reader(i * BLOCK, (j + 1) * BLOCK, 1.0)
     z, s = read(0, BLOCK, 0, BLOCK, with_src=True)
     zf = z.astype(np.float64)
-    zf[z <= 0] = np.nan                          # the engine's no data
+    zf[z <= NO_DATA] = np.nan                    # the engine's no data
     q, st = quantize(zf, UNIT, ())              # raises unless every cell is within half a unit
     if not st['cells']:
         return i, j, 0, 0
@@ -306,10 +307,10 @@ def close():
 
 
 def window(root, kind, x0, y0, a, b, c, e):
-    """ Rows a..b, columns c..e of the grid with top-left (x0, y0): heights in metres (0 no data)
-    or source codes. """
+    """ Rows a..b, columns c..e of the grid with top-left (x0, y0): heights in metres (NO_DATA no data)
+    or source codes (0 no data). """
     from rasterio.windows import Window
-    out = np.zeros((b - a, e - c), np.float32 if kind == 'z' else np.uint8)
+    out = np.full((b - a, e - c), NO_DATA, np.float32) if kind == 'z' else np.zeros((b - a, e - c), np.uint8)
     X0, X1, Ytop, Ybot = x0 + c, x0 + e, y0 - a, y0 - b
     for i in range(X0 // BLOCK, (X1 - 1) // BLOCK + 1):
         for j in range(Ybot // BLOCK, (Ytop - 1) // BLOCK + 1):
@@ -320,7 +321,7 @@ def window(root, kind, x0, y0, a, b, c, e):
             by1, by0 = min(Ytop, (j + 1) * BLOCK), max(Ybot, j * BLOCK)
             v = d.read(1, window=Window(bx0 - i * BLOCK, (j + 1) * BLOCK - by1, bx1 - bx0, by1 - by0))
             if kind == 'z':
-                v = np.where(v == NODATA, 0, v.astype(np.float32) * np.float32(UNIT))
+                v = np.where(v == NODATA, np.float32(NO_DATA), v.astype(np.float32) * np.float32(UNIT))
             out[Ytop - by1:Ytop - by0, bx0 - X0:bx1 - X0] = v
     return out
 
@@ -392,7 +393,7 @@ def verify(root, cells, seed=1):
         x, y = i * BLOCK + c + 0.5, (j + 1) * BLOCK - r - 0.5
         g = window(root, 'z', i * BLOCK, (j + 1) * BLOCK, r, r + 1, c, c + 1)[0, 0]
         s = window(root, 'src', i * BLOCK, (j + 1) * BLOCK, r, r + 1, c, c + 1)[0, 0]
-        if g > 0:
+        if g > NO_DATA:
             if s not in code:
                 counts['skipped'] += 1
                 continue
@@ -413,7 +414,7 @@ def verify(root, cells, seed=1):
                 worst.append((x, y, float(g), float(v[1, 1])))
         else:
             vals = [_exact(sname, x, y) for sname in meta['sources'] if sname in ('SK', 'CZ', 'AT')]
-            has = [v for v in vals if v is not None and np.isfinite(v[1, 1]) and v[1, 1] > 0]
+            has = [v for v in vals if v is not None and np.isfinite(v[1, 1]) and v[1, 1] > NO_DATA]
             counts['nodata_dropped' if has else 'nodata_agrees'] += 1
     print(json.dumps(counts))
     for w in worst[:20]:

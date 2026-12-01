@@ -10,7 +10,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from catchments import despike, reference, run, walk, walk_line  # noqa: E402
+from catchments import NO_DATA, despike, reference, run, walk, walk_line  # noqa: E402
 
 
 def noise(h, w, seed, scale=100.0, quantum=None):
@@ -46,7 +46,7 @@ def border_flags(z, rec):
             cz = flat[col]
             ok = lambda q: flat[q] > cz or (flat[q] == cz and q < col)
         else:
-            ok = lambda q: flat[q] > 0
+            ok = lambda q: flat[q] > NO_DATA
         seen = {top}
         stack = [top]
         hit = False
@@ -54,7 +54,7 @@ def border_flags(z, rec):
             p = stack.pop()
             r, c = divmod(p, W)
             if r in (0, H - 1) or c in (0, W - 1) or any(
-                    flat[rr * W + cc] <= 0 for rr in (r - 1, r, r + 1) for cc in (c - 1, c, c + 1)
+                    flat[rr * W + cc] <= NO_DATA for rr in (r - 1, r, r + 1) for cc in (c - 1, c, c + 1)
                     if 0 <= rr < H and 0 <= cc < W):
                 hit = True                      # the window's edge, or a hole in the data
                 break
@@ -163,11 +163,23 @@ class EngineTests(unittest.TestCase):
 
     def test_holes_in_the_data(self):
         z = smooth_hills(60, 60, 11)
-        z[20:30, 5:50] = 0                        # a lake right across, and specks
-        z[noise(60, 60, 12) > 98] = 0
+        z[20:30, 5:50] = NO_DATA                  # a lake right across, and specks
+        z[noise(60, 60, 12) > 98] = NO_DATA
         for tile in (60, 15, 7):
             with self.subTest(tile=tile):
                 self.check(z, tile)
+
+    def test_below_sea_level(self):
+        # polders: ground below 0 is ground, holes in it no data; a col below 0 gives more prominence than height
+        z = smooth_hills(60, 60, 13) - 120
+        z[25:28, :] = NO_DATA                     # a ditch right across
+        z[noise(60, 60, 14) > 99] = NO_DATA
+        self.assertTrue((z[z > NO_DATA] < 0).mean() > 0.5, 'most of the ground below sea level')
+        for tile in (60, 15, 7):
+            with self.subTest(tile=tile):
+                rec, _, _ = self.check(z, tile)
+                low = rec['col'] >= 0
+                self.assertTrue((rec['cz'][low] < 0).any(), 'key cols below sea level')
 
     def test_strips(self):
         z = smooth_hills(1, 300, 2)
@@ -453,7 +465,7 @@ class StoreTests(unittest.TestCase):
     @staticmethod
     def fp(z):
         import hashlib
-        return lambda a, b, c, d: hashlib.sha1(z[a:b, c:d].tobytes()).hexdigest() if (z[a:b, c:d] > 0).any() else None
+        return lambda a, b, c, d: hashlib.sha1(z[a:b, c:d].tobytes()).hexdigest() if (z[a:b, c:d] > NO_DATA).any() else None
 
     def stored(self, z, tile, store, tiles=None, jobs=1, thr=10.0):
         from catchments import run_store
@@ -469,9 +481,9 @@ class StoreTests(unittest.TestCase):
         cases = [(noise(37, 41, 1), 9), (noise(37, 41, 2, quantum=5), 5), (smooth_hills(60, 50, 3), 8),
                  (smooth_hills(64, 64, 4, quantum=1), 16)]
         holes = smooth_hills(60, 60, 5)
-        holes[10:30, 5:22] = 0                  # a hole, whole tiles of it
-        holes[:, 41:43] = 0
-        holes[44:, :20] = 0
+        holes[10:30, 5:22] = NO_DATA            # a hole, whole tiles of it
+        holes[:, 41:43] = NO_DATA
+        holes[44:, :20] = NO_DATA
         cases += [(holes, 10), (holes, 7)]
         for z, tile in cases:
             with self.subTest(shape=z.shape, tile=tile), tempfile.TemporaryDirectory() as d:
@@ -495,7 +507,7 @@ class StoreTests(unittest.TestCase):
         for seed in range(4):
             z = smooth_hills(72, 72, 10 + seed)
             part = z.copy()
-            part[:, 40:] = 0                    # the first country; the second comes later
+            part[:, 40:] = NO_DATA              # the first country; the second comes later
             tile = 8
             with self.subTest(seed=seed), tempfile.TemporaryDirectory() as d:
                 self.stored(part, tile, d)
@@ -510,7 +522,7 @@ class StoreTests(unittest.TestCase):
         import tempfile
         z = smooth_hills(64, 64, 7)
         tiles = [(i, j) for i in range(8) for j in range(8) if (i - 3) ** 2 + (j - 4) ** 2 <= 9]
-        cut = np.zeros_like(z)
+        cut = np.full_like(z, NO_DATA)
         for i, j in tiles:
             cut[i * 8:(i + 1) * 8, j * 8:(j + 1) * 8] = z[i * 8:(i + 1) * 8, j * 8:(j + 1) * 8]
         want, _ = run(lambda a, b, c, e: cut[a:b, c:e], 64, 64, 8, 10.0)
@@ -532,7 +544,7 @@ class StoreTests(unittest.TestCase):
                 rng = np.random.default_rng(seed)
                 for _ in range(6):
                     r, c = rng.integers(0, 70, 2)
-                    z[r:r + rng.integers(2, 12), c:c + rng.integers(2, 12)] = 0
+                    z[r:r + rng.integers(2, 12), c:c + rng.integers(2, 12)] = NO_DATA
             tile = (8, 5, 16)[seed % 3]
             n = -(-80 // tile)
             for tiles in ([(i, j) for i in range(n) for j in range(n * 6 // 10)],

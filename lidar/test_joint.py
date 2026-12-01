@@ -32,9 +32,10 @@ class OrderTests(unittest.TestCase):
         res = [joint._sources.BY_KEY[k]['res'] for k in alps]
         self.assertEqual(res, sorted(res))
 
-    def test_italy_is_taken_as_given_the_others_convert(self):
+    def test_italy_and_luxembourg_are_taken_as_given_the_others_convert(self):
+        # no free grid converts Italy's orthometric heights or Luxembourg's NG95 (PROJ has only a ballpark)
         for k in joint.INDEXED:
-            self.assertEqual(joint.HEIGHTS[k] is None, k.startswith('IT-'), k)
+            self.assertEqual(joint.HEIGHTS[k] is None, k.startswith('IT-') or k == 'LU', k)
 
 
 class CellsTests(unittest.TestCase):

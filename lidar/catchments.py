@@ -48,7 +48,7 @@ from numba.typed import Dict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from data import path  # noqa: E402
-from tiled import _above, _find  # noqa: E402
+from tiled import NO_DATA, _above, _find  # noqa: E402
 
 THRESHOLD = 10.0
 
@@ -74,7 +74,7 @@ def despike(z, spike=SPIKE):
     for y in range(1, h - 1):
         for x in range(1, w - 1):
             v = z[y, x]
-            if v <= 0:
+            if v <= NO_DATA:
                 continue
             a = -np.inf
             b = -np.inf
@@ -88,7 +88,7 @@ def despike(z, spike=SPIKE):
                         a = q
                     elif q > b:
                         b = q
-            if b > 0 and v > b + spike:
+            if b > NO_DATA and v > b + spike:
                 out[y, x] = b
                 n += 1
     return out, n
@@ -99,14 +99,14 @@ def despike(z, spike=SPIKE):
 @njit(cache=True)
 def label_tile(z, w, h, r0, c0, W, H):
     """
-    Each cell's top, by steepest ascent within the tile. `ptr`: -2 no data (z <= 0), the cell
+    Each cell's top, by steepest ascent within the tile. `ptr`: -2 no data (z <= NO_DATA), the cell
     itself for a top. Cells on the tile's edge (not the window's) are tops of their own.
     """
     n = w * h
     ptr = np.full(n, -2, np.int64)
     edge = np.zeros(n, np.bool_)
     for v in range(n):
-        if z[v] <= 0:
+        if z[v] <= NO_DATA:
             continue
         y = v // w
         x = v - y * w
@@ -125,7 +125,7 @@ def label_tile(z, w, h, r0, c0, W, H):
                 if yy < 0 or yy >= h or xx < 0 or xx >= w:
                     continue
                 q = yy * w + xx
-                if z[q] <= 0:
+                if z[q] <= NO_DATA:
                     continue
                 gq = (r0 + yy) * W + c0 + xx
                 if _above(z[q], gq, z[best], gb):
@@ -193,7 +193,7 @@ def tile_passes(z, ptr, lab, labg, node_of, nnodes, w, h, r0, c0, W):
                     continue
                 q = yy * w + xx
                 zq = z[q]
-                if zq <= 0 or not _above(zq, gv + dy * W + dx, zv, gv):
+                if zq <= NO_DATA or not _above(zq, gv + dy * W + dx, zv, gv):
                     continue
                 a = node_of[lab[q]]
                 dup = False
@@ -270,7 +270,7 @@ def tile_passes(z, ptr, lab, labg, node_of, nnodes, w, h, r0, c0, W):
                     continue
                 q = yy * w + xx
                 gq = (r0 + yy) * W + c0 + xx
-                if z[q] <= 0 or not _above(z[q], gq, z[v], gv):
+                if z[q] <= NO_DATA or not _above(z[q], gq, z[v], gv):
                     continue
                 p_nb[i, j] = node_of[lab[q]]
                 p_lab[i, j] = labg[q]
@@ -846,7 +846,7 @@ def ring_cells(zf, lab, labg, node_of, edge, w, h, r0, c0, W):
 
 def flood_tile(zp, bounds, W, H, thr, top_level=False):
     """
-    One tile from its heights (2-D, float32, z <= 0 no data), with a ring of one cell around it
+    One tile from its heights (2-D, float32, z <= NO_DATA no data), with a ring of one cell around it
     where the window has one: the edge of the data — the window's, or a hole — is known per cell.
     """
     r0, r1, c0, c1 = bounds
@@ -855,7 +855,7 @@ def flood_tile(zp, bounds, W, H, thr, top_level=False):
     zf = np.ascontiguousarray(zp[t:t + h, l:l + w], dtype=np.float32).ravel()
     ptr, lab, edge = label_tile(zf, w, h, r0, c0, W, H)
     # next to no data: beyond it the key col may lie as well
-    holes = zp <= 0
+    holes = zp <= NO_DATA
     has_hole = bool(holes.any())
     near = np.zeros(1, np.bool_)
     if has_hole:
@@ -916,7 +916,7 @@ def seam_passes(cells, W, H, rg, rz, rrep, rlab):
                 iq = np.searchsorted(rg, q)
                 if iq >= len(rg) or rg[iq] != q:
                     continue
-                if rz[iq] <= 0 or not _above(rz[iq], q, zv, v):
+                if rz[iq] <= NO_DATA or not _above(rz[iq], q, zv, v):
                     continue
                 p_nb[i, j] = rrep[iq]
                 p_lab[i, j] = rlab[iq]
@@ -1200,6 +1200,97 @@ def _gather(records, fwds):
     return {k: v[srt] for k, v in rec.items()}, int(len(key))
 
 
+def _gather_store(st, hashes, tile, W, tile_stats, log=None, cache_bytes=8 << 30):
+    """
+    `_gather` over the blocks kept in `st` (`hashes[level][(bi, bj)]`), without holding every block's
+    forwarding at once: a run's forwarding can be billions of entries (ground full of holes, as the
+    Netherlands' ditches and buildings, forwards weakly nearly every lesser top). A forwarding key is a
+    cell of the block that wrote it, so a label is looked for only in the tile that holds its cell and
+    that tile's blocks above it, each block's tables loaded when a label needs them (`cache_bytes` of
+    them kept). The records are read first, each block's statistics with them (`tile_stats`, level 0).
+    """
+    from collections import OrderedDict
+    keys = ('top', 'col', 'hz', 'cz', 'far', 'border', 'contested')
+    records, nfwd = [], 0
+    for level, hs in enumerate(hashes):
+        for h in hs.values():
+            r = st.rec(h)
+            if r is None:
+                continue
+            records.append(r['records'])
+            nfwd += sum(len(r['fwd'][k]) for k in ('key', 'wkey') if k in r['fwd'])
+            if level == 0:
+                tile_stats.append(r['stats'])
+    if not records:
+        records = [dict(top=np.empty(0, np.int64), col=np.empty(0, np.int64), hz=np.empty(0, np.float32),
+                        cz=np.empty(0, np.float32), far=np.empty(0, np.int64), border=np.empty(0, np.bool_),
+                        contested=np.empty(0, np.bool_))]
+    rec = {k: np.concatenate([r[k] for r in records]) for k in keys}
+    del records
+    if log:
+        log(f'{len(rec["top"])} tops, {nfwd} forwards in the blocks: resolving')
+
+    cache, held = OrderedDict(), [0]
+    none = np.empty(0, np.int64)
+
+    def table(h):
+        if h in cache:
+            cache.move_to_end(h)
+            return cache[h]
+        r = st.rec(h)
+        f = r['fwd'] if r is not None else {}
+        k = np.concatenate([f.get('key', none), f.get('wkey', none)])
+        v = np.concatenate([f.get('val', none), f.get('wval', none)])
+        w = np.concatenate([np.zeros(len(f.get('key', none)), np.bool_), np.ones(len(f.get('wkey', none)), np.bool_)])
+        s = np.argsort(k, kind='stable')
+        t = cache[h] = (k[s], v[s], w[s])
+        held[0] += sum(a.nbytes for a in t)
+        while held[0] > cache_bytes and len(cache) > 1:
+            _, old = cache.popitem(last=False)
+            held[0] -= sum(a.nbytes for a in old)
+        return t
+
+    out = rec['far'].copy()
+    hit = np.zeros(len(out), np.bool_)
+    active = np.flatnonzero(out >= 0)
+    rounds = 0
+    while len(active):
+        rounds += 1
+        if rounds > nfwd + 1:
+            raise ValueError('a cycle in the forwarding')
+        x = out[active]
+        r, c = np.divmod(x, W)
+        moved = np.zeros(len(active), np.bool_)
+        for level, hs in enumerate(hashes):
+            size = tile << level
+            bi, bj = r // size, c // size
+            todo = np.flatnonzero(~moved)
+            if not len(todo):
+                break
+            order = todo[np.lexsort((bj[todo], bi[todo]))]
+            cut = np.flatnonzero(np.diff(bi[order]) | np.diff(bj[order])) + 1
+            for grp in np.split(order, cut):
+                h = hs.get((int(bi[grp[0]]), int(bj[grp[0]])))
+                if h is None:
+                    continue
+                k, v, w = table(h)
+                if not len(k):
+                    continue
+                i = np.minimum(np.searchsorted(k, x[grp]), len(k) - 1)
+                found = k[i] == x[grp]
+                g, i = grp[found], i[found]
+                out[active[g]] = v[i]
+                hit[active[g]] |= w[i]
+                moved[g] = True
+        active = active[moved]
+        active = active[out[active] >= 0]
+    if log:
+        log(f'resolved in {rounds} rounds')
+    rec['far'], rec['weak'] = out, hit | rec.pop('contested')
+    srt = np.argsort(rec['top'])
+    return {k: v[srt] for k, v in rec.items()}, nfwd
+
+
 # ------------------------------------------------------------------ kept blocks: runs that grow
 
 class Store:
@@ -1308,7 +1399,7 @@ def _ring_mask(zp, b, halo, mask):
     cols = {-1: slice(0, l), 0: slice(l, l + w), 1: slice(l + w, l + w + rgt)}
     for (dy, dx), m in zip(NEIGHBOURS, mask):
         if m == '0':
-            zp[rows[dy], cols[dx]] = 0
+            zp[rows[dy], cols[dx]] = NO_DATA
     return zp
 
 
@@ -1317,7 +1408,7 @@ def _store_tile_job(args):
     halo = (max(b[0] - 1, 0), min(b[1] + 1, H), max(b[2] - 1, 0), min(b[3] + 1, W))
     zp = _ring_mask(np.array(_READ(*halo), dtype=np.float32), b, halo, mask)
     t, l = b[0] - halo[0], b[2] - halo[2]
-    if not (zp[t:t + b[1] - b[0], l:l + b[3] - b[2]] > 0).any():
+    if not (zp[t:t + b[1] - b[0], l:l + b[3] - b[2]] > NO_DATA).any():
         Store(root).save(h, None, keep)
         return None
     o = flood_tile(zp, b, W, H, thr, top_level=top)
@@ -1454,17 +1545,7 @@ def run_store(read, fingerprint, store, H, W, tile, thr=THRESHOLD, tiles=None, s
             pool.close()
             pool.join()
 
-    records, fwds = [], []
-    for level in range(depth + 1):
-        for h in hashes[level].values():
-            r = st.rec(h)
-            if r is None:
-                continue
-            records.append(r['records'])
-            fwds.append(r['fwd'])
-            if level == 0:
-                stats['tiles'].append(r['stats'])
-    rec, stats['forward'] = _gather(records, fwds)
+    rec, stats['forward'] = _gather_store(st, hashes, tile, W, stats['tiles'], log)
     if name:
         st.record_run(name, dict(H=H, W=W, tile=tile, threshold=thr, salt=salt, time=time.strftime('%Y-%m-%d %H:%M')),
                       [h for lv in hashes for h in lv.values()])
@@ -1635,9 +1716,9 @@ def window(center, size, tile, thr, out, check):
         z = heights(d, d.read(1, window=Window(c0, r0, size, size), boundless=True, fill_value=d.nodata))
         transform = d.window_transform(Window(c0, r0, size, size))
         crs = d.crs
-    z[np.isnan(z)] = 0
+    z[np.isnan(z)] = NO_DATA
     H, W = z.shape
-    print(f'window {H}×{W} at row {r0}, col {c0}; no data: {(z <= 0).sum()} cells', flush=True)
+    print(f'window {H}×{W} at row {r0}, col {c0}; no data: {(z <= NO_DATA).sum()} cells', flush=True)
     t0 = time.time()
     rec, stats = run(lambda a, b, c, e: z[a:b, c:e], H, W, tile, thr, log=lambda s: print(s, flush=True))
     t_run = time.time() - t0
@@ -1715,7 +1796,7 @@ def dmr5_reader(source, r0, c0):
         # a cell wider all round for the spike filter, then trimmed
         z = heights(ds, ds.read(1, window=Window(c0 + c - 1, r0 + a - 1, e - c + 2, b - a + 2),
                                 boundless=True, fill_value=ds.nodata))
-        z[np.isnan(z)] = 0
+        z[np.isnan(z)] = NO_DATA
         z, n = despike(z)
         if n:
             print(f'  {n} spikes in rows {a}-{b}, cols {c}-{e}', flush=True)
@@ -1771,12 +1852,12 @@ def fabdem_reader(north, west):
     """
     Windows of a 1″ grid whose cell (0, 0) is centred at (north, west), from FABDEM's 1° tiles
     (pixel centres on whole arcseconds; a tile's first row is its north edge). The sea is 0
-    there and no data (z <= 0) to the engine, as is a tile FABDEM does not have.
+    there, and no data (NO_DATA) to the engine, as is a tile FABDEM does not have.
     """
     import rasterio
 
     def read(a, b, c, e):
-        z = np.zeros((b - a, e - c), np.float32)
+        z = np.full((b - a, e - c), NO_DATA, np.float32)
         for ty in range(a // ARC, (b - 1) // ARC + 1):
             for tx in range(c // ARC, (e - 1) // ARC + 1):
                 lat, lon = north - ty - 1, west + tx
@@ -1795,7 +1876,7 @@ def fabdem_reader(north, west):
                 r0, r1 = max(a, ty * ARC), min(b, (ty + 1) * ARC)
                 c0, c1 = max(c, tx * ARC), min(e, (tx + 1) * ARC)
                 z[r0 - a:r1 - a, c0 - c:c1 - c] = t[r0 - ty * ARC:r1 - ty * ARC, c0 - tx * ARC:c1 - tx * ARC]
-        z[~np.isfinite(z) | (z < -1000)] = 0
+        z[~np.isfinite(z) | (z <= 0)] = NO_DATA
         return z
     return read
 
@@ -1804,8 +1885,8 @@ COPERNICUS = path('copernicus', env='TREELINE_COPERNICUS')
 #: GLO-90 (3″) for the few land tiles GLO-30 withholds (Armenia, Azerbaijan): coarser, but
 #: without it the Caucasus has a hole that cuts the routes through it.
 GLO90 = path('glo90', env='TREELINE_GLO90')
-#: Added to every land cell, so that land below sea level (the Dead Sea, -430 m) stays above
-#: zero, which the engine reads as no data; only the ocean is 0. Taken off again in the output.
+#: Added to every land cell, so that land below sea level (the Dead Sea, -430 m) stays above zero and an
+#: island's prominence (its height) counts from the ocean; the ocean is no data. Taken off again in the output.
 LIFT = 1000.0
 #: Known summits burned in: {(lat0, lon0) of the 1° tile: [(row, col, height)]}, see `load_burns`.
 _BURN = {}
@@ -1861,7 +1942,7 @@ def world_tile(lat, lon):
     """
     The 1° tile whose south-west corner is (lat, lon) as the engine is to read it: MODEL's (GEDTM30, which has
     every tile Copernicus GLO-30 has; where GLO-30 withholds one, GLO-90 at 3″); the ocean (Copernicus's
-    water-body mask, class 1) 0, every other cell lifted by LIFT, lakes and rivers included, so
+    water-body mask, class 1) no data, every other cell lifted by LIFT, lakes and rivers included, so
     that a canal joins what it joins. None where Copernicus has no tile (the open ocean, and
     the few land tiles it withholds: those read as no data, an edge).
     """
@@ -1876,15 +1957,15 @@ def world_tile(lat, lon):
         if MODEL == 'gedtm30' and not os.path.exists(model_tile(lat, lon)):
             raise FileNotFoundError(f'{model_tile(lat, lon)}: fetch it first (gedtm30.py fetch)')
         z = read_model(model_tile(lat, lon))
-    z = np.where(np.isfinite(z) & (z > -1000), z + LIFT, 0).astype(np.float32)
+    z = np.where(np.isfinite(z) & (z > -1000), z + LIFT, NO_DATA).astype(np.float32)
     try:
         wbm = (_from_90(rasterio.open(_glo90_name(lat, lon, 'WBM')).read(1)) if coarse
                else _to_arc(rasterio.open(_glo_name(lat, lon, 'WBM')).read(1)))
-        z[wbm == 1] = 0
+        z[wbm == 1] = NO_DATA
     except rasterio.errors.RasterioIOError:
         pass
     for r, c, h in _BURN.get((lat, lon), ()):
-        if z[r, c] > 0:
+        if z[r, c] > NO_DATA:
             z[r, c] = max(z[r, c], h + LIFT)
     return z
 
@@ -1893,7 +1974,7 @@ def world_reader(north, west):
     """Windows of the 1″ world grid whose cell (0, 0) is centred at (north, west); see `world_tile`."""
 
     def read(a, b, c, e):
-        z = np.zeros((b - a, e - c), np.float32)
+        z = np.full((b - a, e - c), NO_DATA, np.float32)
         cache = _DS.setdefault(os.getpid(), {})
         for ty in range(a // ARC, (b - 1) // ARC + 1):
             for tx in range(c // ARC, (e - 1) // ARC + 1):
@@ -1997,7 +2078,8 @@ def fabdem(bbox, out, tile=5000, thr=THRESHOLD, jobs=10, line_cutoff=100.0):
 
 
 def raster_reader(path):
-    """Windows of one raster, no data and the sea (z <= 0, or the file's nodata) as no data."""
+    """Windows of one raster, its no data and the sea (z <= 0: a raster says nothing else of where the sea is)
+    as the engine's no data."""
     import rasterio
     from rasterio.windows import Window
 
@@ -2005,7 +2087,7 @@ def raster_reader(path):
         ds = _DS.get(os.getpid()) or _DS.setdefault(os.getpid(), rasterio.open(path))
         z = heights(ds, ds.read(1, window=Window(c, a, e - c, b - a), boundless=True,
                                 fill_value=ds.nodata if ds.nodata is not None else 0))
-        z[np.isnan(z) | (z < -1000)] = 0
+        z[np.isnan(z) | (z <= 0)] = NO_DATA
         return z
     return read
 

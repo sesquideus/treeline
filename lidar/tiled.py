@@ -54,6 +54,9 @@ from numba import njit
 from data import path
 
 ARC = 3600                  # cells per degree
+#: no data, to the flood: a cell at or below this (the sea, a hole, beyond the data). Ground below sea level is
+#: ground (polders, the Dead Sea at -430 m). This module's own grids keep the sea as 0 and convert on reading.
+NO_DATA = -1000.0
 
 
 # ------------------------------------------------------------------ the grid
@@ -177,8 +180,8 @@ def flood_core(order, z, gid, edge, ptr, nbr, gw, gh):
     vias = np.empty(64, np.int64)            # per root, the first neighbour found in it
     for k in range(len(order)):
         v = order[k]
-        if z[v] <= 0:
-            break                                # the sea and below: done
+        if z[v] <= NO_DATA:
+            break                                # no data from here on: done
         m = 0
         if gw > 0:
             y = v // gw
@@ -415,6 +418,7 @@ def flood_tile(args):
         save(work, 0, bi, bj, NO_DEATHS, (np.empty(0, np.int64), np.empty(0, np.float32)),
              (np.empty(0, np.int64), np.empty(0, np.int64)))
         return 0
+    z = np.where(z > 0, z, NO_DATA).astype(z.dtype)     # this grid's sea (0) as the flood's no data
     rr, cc = np.divmod(np.arange(h * w, dtype=np.int64), w)
     gid = (rr + r0) * g.cols + (cc + c0)
     edge = (rr == 0) | (rr == h - 1) | (cc == 0) | (cc == w - 1)
@@ -737,6 +741,7 @@ def check(work, block, jobs, tiles, reference=False):
     tops, col, isle, hz, cz, farc = load_deaths(sub)
     mine = dict(zip(tops.tolist(), col.tolist()))
     zz = np.array(g.array()).ravel()
+    zz = np.where(zz > 0, zz, NO_DATA).astype(np.float32)       # this grid's sea (0) as the flood's no data
     rr, cc = np.divmod(np.arange(len(zz), dtype=np.int64), g.cols)
     gid = rr * g.cols + cc
     # in one piece: the same flood with no tiles at all
