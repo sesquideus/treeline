@@ -74,7 +74,7 @@ AT = path('intcm', 'AT', env='TREELINE_ALS_AT')
 #: the Alpine sources, found through their tile indexes (`tileindex.py`) under their `sources.py` keys, each
 #: with its code in the output; the reader takes them after Germany, finest first (`sources.priority`)
 CODES = {'CH': 8, 'FR': 9, 'SI': 10, 'IT-MASE05': 11, 'IT-TN': 12, 'IT-FVG': 13, 'IT-MASE': 14, 'IT-VDA': 15,
-         'IT-BZ': 16, 'IT-LOM': 17}
+         'IT-BZ': 16, 'IT-LOM': 17, 'NL': 18, 'LU': 19}
 INDEXED = tuple(sorted(CODES, key=_sources.priority))
 #: each source's height system, as PROJ knows it (heights relative to these become EGM2008); None: no free
 #: grid converts it (Italy's orthometric heights), and the flood takes its heights as given (the user, 2026-11-29)

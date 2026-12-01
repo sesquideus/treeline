@@ -204,6 +204,12 @@ class Near:
 
 
 tops = run['summits']
+# a run without the model (--sources without FABDEM) has cells of no data: a top or key col on one stands at the
+# edge of the data (always a border top), and nothing is measured there
+nodata = [t for t in tops if 'no data' in (t['source'], t.get('col_source'))]
+if nodata:
+    print(f'  {len(nodata)} tops left out: their top or key col on no data (the edge of the data)')
+    tops = [t for t in tops if 'no data' not in (t['source'], t.get('col_source'))]
 unconverted = 0
 for t in tops:
     t['model'] = t['source'] in MODEL
