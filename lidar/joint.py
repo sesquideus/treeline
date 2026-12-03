@@ -95,6 +95,56 @@ SOURCES = set(ALL_SOURCES)      # what the reader uses (set by main before the w
 #: which without FABDEM around them would each be a top of its own. A window is read this many
 #: cells wider all round to judge them, so every window decides each island alike.
 ISLAND = 200
+#: each lidar source's own country (OSM outlines, $TREELINE_DATA/borders): inside it that source comes before
+#: every other, whatever ORDER says, so that a neighbour's sheets reaching over the border (Poland's KRON86 into
+#: Lusatia: an older survey, the pit where the lake now is) never stand in for the country's own lidar. ORDER still
+#: decides between two sources of one country and wherever no source is at home (the user, 2026-12-02).
+HOME = {'SK': ('sk',), 'CZ': ('cz',), 'PLE': ('pl',), 'PL': ('pl',), 'AT': ('at',), 'DE': ('de',),
+        **{k: {'CH': ('ch', 'li'), 'IT': ('it', 'sm', 'va')}.get(_sources.BY_KEY[k]['country'],
+                                                              (_sources.BY_KEY[k]['country'].lower(),))
+           for k in INDEXED}}
+
+
+_HOMES = {}
+
+
+def home_outlines(codes):
+    """ The OSM outlines of these countries in the target CRS, read once per process. """
+    cache = _HOMES
+    for code in codes:
+        if code not in cache:
+            import shapely
+            from shapely.geometry import shape
+            from shapely.ops import transform
+            from pyproj import Transformer
+            import borders
+            with open(os.path.join(borders.DIR, f'{code}.geojson')) as f:
+                g = json.load(f)
+            geoms = [shape(ft['geometry']) for ft in g.get('features', [g])] if g.get('type') == 'FeatureCollection' \
+                else [shape(g.get('geometry', g))]
+            tr = Transformer.from_crs('EPSG:4326', CRS, always_xy=True)
+            geom = transform(tr.transform, shapely.union_all(geoms))
+            shapely.prepare(geom)
+            cache[code] = geom
+    return [cache[c] for c in codes]
+
+
+def home_file(code):
+    import borders
+    return os.path.join(borders.DIR, f'{code}.geojson')
+
+
+def at_home(st, source, bounds, tr, h, w):
+    """ Which cells of the window lie in `source`'s own country (None for the model). """
+    if source not in HOME:
+        return None
+    import shapely
+    from rasterio.features import rasterize
+    shapes = [g for g in (shapely.clip_by_rect(o, *bounds) for o in home_outlines(HOME[source]))
+              if not g.is_empty]
+    if not shapes:
+        return np.zeros((h, w), bool)
+    return rasterize(shapes, out_shape=(h, w), transform=tr, fill=0, default_value=1, dtype=np.uint8).astype(bool)
 #: Copernicus GLO-30's water-body masks (1″, 1° tiles; class 1 the ocean), copied to the SSD: where the sea is.
 #: Heights are taken at face value, the ground below sea level included (the polders); a cell of the ocean
 #: there is the sea if the lidar has it below TIDE (tidal flats, and beaches its 30 m cells take in), and
@@ -446,21 +496,21 @@ def reader(x0, y0, res):
         src = np.zeros((h, w), np.uint8)
         bounds = (wx0, wy0 - h * res, wx0 + w * res, wy0)
 
-        def fill(part, code, source):
-            nonlocal z
-            part[~np.isfinite(part) | (part <= -100) | (part > 1e4)] = np.nan
-            if source:
-                corr = correction(st, source, wx0, wy0, res, h, w)
-                part = part + corr
+        def fill(part, code, where=None):
             new = np.isnan(z) & np.isfinite(part)
+            if where is not None:
+                new &= where
             z[new] = part[new]
             src[new] = code
 
-        for code, source, resampling in ORDER:
-            if source not in SOURCES or (code != 1 and not np.isnan(z).any()):
-                continue
-            fs = files(st, source, bounds)
-            if not fs:
+        # every source the window reaches, in ORDER; the lidar in its own country first (HOME), then ORDER
+        read_ = [(code, source, resampling, fs) for code, source, resampling in ORDER
+                 if source in SOURCES for fs in [files(st, source, bounds)] if fs]
+        lidar = [r for r in read_ if r[1] != 'FABDEM']
+        homes = len(lidar) > 1
+        later = []
+        for code, source, resampling, fs in read_:
+            if source == 'FABDEM' and not np.isnan(z).any():
                 continue
             part = np.full((h, w), np.nan, np.float32)
             for f, nodata in fs:
@@ -474,7 +524,19 @@ def reader(x0, y0, res):
                     if source == 'FABDEM':      # a degree with no tile: the sea
                         continue
                     raise
-            fill(part, code, None if source == 'FABDEM' else source)
+            part[~np.isfinite(part) | (part <= -100) | (part > 1e4)] = np.nan
+            if source != 'FABDEM':
+                part = part + correction(st, source, wx0, wy0, res, h, w)
+            if homes and source != 'FABDEM':
+                fill(part, code, at_home(st, source, bounds, tr, h, w))
+                later.append((part, code))
+            else:
+                for p, c in later:              # the lidar beyond its country, before the model
+                    fill(p, c)
+                later = []
+                fill(part, code)
+        for p, c in later:
+            fill(p, c)
         # the sea: the ocean's cells the lidar has low (tidal flats), and the model's
         low = np.isfinite(z) & ((z <= TIDE) | (src == 4))
         if low.any():
@@ -495,85 +557,132 @@ def reader(x0, y0, res):
     return read
 
 
-def sources_at(xs, ys):
+def sources_at(xs, ys, jobs=1):
     """
     Which source each point of the target grid (xs, ys: cell centres) takes its height from, as
     the reader decides it: the first of Slovakia, Czechia, Poland, Austria, Germany with data there, else FABDEM (0: no data,
     when FABDEM is not read). Only the sources in SOURCES count.
-    One batch per source: sampled at the points, not read again window by window.
+    Each file a point may lie in is opened once, for all its points; the tile indexes are read once, and the
+    points go to `jobs` workers by 10 km cell (opening files is mostly waiting on the disks).
     """
-    import rasterio
-    from pyproj import Transformer
     xs, ys = np.asarray(xs, float), np.asarray(ys, float)
+    cells = dict(PLE=evrf_sheets() if 'PLE' in SOURCES else {}, DE=de_tiles() if 'DE' in SOURCES else {},
+                 **{k: index_cells([k]) for k in INDEXED if k in SOURCES})
+    if jobs <= 1 or len(xs) < 2000:
+        return _sources_at(xs, ys, cells)
+    import multiprocessing
+    global _SA
+    _SA = (xs, ys, cells)
+    order = np.lexsort((ys // 10000, xs // 10000))
+    chunks = np.array_split(order, jobs * 16)
+    out = np.empty(len(xs), np.uint8)
+    with multiprocessing.get_context('fork').Pool(jobs) as pool:
+        for idx, part in zip(chunks, pool.imap(_sources_at_job, chunks)):
+            out[idx] = part
+    _SA = None
+    return out
+
+
+_SA = None
+
+
+def _sources_at_job(idx):
+    xs, ys, cells = _SA
+    return _sources_at(xs[idx], ys[idx], cells)
+
+
+def _sources_at(xs, ys, cells):
+    """ `sources_at` for these points, with the files of each source by 10 km cell (`cells`): as the reader,
+    each lidar first in its own country (HOME), then in ORDER. """
+    import rasterio
+    import shapely
+    from pyproj import Transformer
     out = np.full(len(xs), 4, np.uint8)
     todo = np.ones(len(xs), bool)
-
-    def ok(v, nodata):
-        v = np.asarray(v, float)
-        good = np.isfinite(v) & (v > -100) & (v < 1e4)
-        return good & (v != nodata) if nodata is not None else good
-
     if 'FABDEM' not in SOURCES:
         out[:] = 0
-    if 'SK' in SOURCES:
-        with rasterio.open(SK) as d:
-            px, py = Transformer.from_crs(CRS, d.crs, always_xy=True).transform(xs, ys)
-            v = heights(d, np.array([t[0] for t in d.sample(zip(px, py), masked=False)]))
-            hit = ok(v, None)
-            out[hit] = 1
-            todo &= ~hit
-    for code, folder, crs, size, name in ((2, CZ, 'EPSG:3045', 2000, lambda e, n: f'{e:03d}_{n:04d}.tif'),
-                                          (5, None, 'EPSG:2180', None, None),
-                                          (3, PL, 'EPSG:2180', 10000, lambda e, n: f'n{n:04d}_e{e:04d}.tif'),
-                                          (6, AT, CRS, AT_TILE, lambda e, n: at_name(e * 1000, n * 1000))):
-        if not todo.any() or {2: 'CZ', 5: 'PLE', 3: 'PL', 6: 'AT'}[code] not in SOURCES:
-            continue
-        if code == 5:
-            cells = evrf_sheets()
-            px, py = Transformer.from_crs(CRS, crs, always_xy=True).transform(xs, ys)
-            for i in np.flatnonzero(todo):
-                for e0, n0, e1, n1, f in cells.get((int(px[i] // 10000), int(py[i] // 10000)), ()):
-                    if e0 <= px[i] <= e1 and n0 <= py[i] <= n1:
-                        with rasterio.open(f) as d:
-                            v = heights(d, next(d.sample([(px[i], py[i])], masked=False)), -9999)
-                        if ok(v, None)[0]:
-                            out[i] = 5
-                            todo[i] = False
-                            break
-            continue
-        if not os.path.isdir(folder):
-            continue
-        px, py = Transformer.from_crs(CRS, crs, always_xy=True).transform(xs, ys)
-        step = size // 1000
-        keys = {}
-        for i in np.flatnonzero(todo):
-            keys.setdefault((int(px[i] // size) * step, int(py[i] // size) * step), []).append(i)
-        for (ek, nk), idx in keys.items():
-            f = os.path.join(folder, name(ek, nk))
-            if not os.path.exists(f):
+    crs_to = {}
+
+    def ok(v):
+        v = np.asarray(v, float)
+        return np.isfinite(v) & (v > -100) & (v < 1e4)
+
+    def hit(idx, v, code):
+        h = idx[ok(v)]
+        out[h] = code
+        todo[h] = False
+
+    def batch(byfile, code, nodata=None):
+        """ Sample each file at the points still without a source that may lie in it. """
+        for f, idx in byfile.items():
+            idx = np.asarray(idx)
+            idx = idx[todo[idx]]
+            if not len(idx):
                 continue
             with rasterio.open(f) as d:
-                v = heights(d, np.array([t[0] for t in d.sample([(px[i], py[i]) for i in idx], masked=False)]),
-                            0 if code == 3 else None)
-                hit = ok(v, None)
-            for i, h in zip(idx, hit):
-                if h:
-                    out[i] = code
-                    todo[i] = False
-    for code, source, cells in [(7, 'DE', de_tiles)] + [(CODES[k], k, lambda k=k: index_cells([k])) for k in INDEXED]:
-        if not todo.any() or source not in SOURCES:
-            continue
-        cells = cells()
-        for i in np.flatnonzero(todo):
-            for x0, y0, x1, y1, f in cells.get((int(xs[i] // 10000), int(ys[i] // 10000)), ()):
-                if x0 <= xs[i] <= x1 and y0 <= ys[i] <= y1:
-                    with rasterio.open(f) as d:
-                        px, py = Transformer.from_crs(CRS, d.crs, always_xy=True).transform(xs[i], ys[i])
-                        v = heights(d, next(d.sample([(px, py)], masked=False)))
-                    if ok(v, None)[0]:
-                        out[i] = code
-                        todo[i] = False
-                        break
+                key = d.crs.to_string()
+                if key not in crs_to:
+                    crs_to[key] = Transformer.from_crs(CRS, d.crs, always_xy=True)
+                px, py = crs_to[key].transform(xs[idx], ys[idx])
+                hit(idx, heights(d, np.array([t[0] for t in d.sample(zip(px, py), masked=False)]), nodata), code)
+
+    def one(source, sel):
+        """ Source `source` at the points of `sel` still without one. """
+        pts = np.flatnonzero(todo & sel)
+        if not len(pts):
+            return
+        if source == 'SK':
+            with rasterio.open(SK) as d:
+                px, py = Transformer.from_crs(CRS, d.crs, always_xy=True).transform(xs[pts], ys[pts])
+                hit(pts, heights(d, np.array([t[0] for t in d.sample(zip(px, py), masked=False)])), 1)
+        elif source == 'PLE':
+            px, py = Transformer.from_crs(CRS, 'EPSG:2180', always_xy=True).transform(xs[pts], ys[pts])
+            byfile = {}
+            for i, x, y in zip(pts, px, py):
+                for e0, n0, e1, n1, f in cells['PLE'].get((int(x // 10000), int(y // 10000)), ()):
+                    if e0 <= x <= e1 and n0 <= y <= n1:
+                        byfile.setdefault(f, []).append(i)
+            batch(byfile, 5, -9999)
+        elif source in ('CZ', 'PL', 'AT'):
+            code, folder, crs, size, name = {
+                'CZ': (2, CZ, 'EPSG:3045', 2000, lambda e, n: f'{e:03d}_{n:04d}.tif'),
+                'PL': (3, PL, 'EPSG:2180', 10000, lambda e, n: f'n{n:04d}_e{e:04d}.tif'),
+                'AT': (6, AT, CRS, AT_TILE, lambda e, n: at_name(e * 1000, n * 1000))}[source]
+            if not os.path.isdir(folder):
+                return
+            px, py = Transformer.from_crs(CRS, crs, always_xy=True).transform(xs[pts], ys[pts])
+            step = size // 1000
+            keys = {}
+            for i, x, y in zip(pts, px, py):
+                keys.setdefault((int(x // size) * step, int(y // size) * step), []).append((i, x, y))
+            for (ek, nk), ps in keys.items():
+                f = os.path.join(folder, name(ek, nk))
+                if not os.path.exists(f):
+                    continue
+                with rasterio.open(f) as d:
+                    v = heights(d, np.array([t[0] for t in d.sample([(x, y) for _, x, y in ps], masked=False)]),
+                                0 if code == 3 else None)
+                hit(np.array([i for i, _, _ in ps]), v, code)
+        else:
+            code = 7 if source == 'DE' else CODES[source]
+            byfile = {}
+            for i in pts:
+                for x0, y0, x1, y1, f in cells[source].get((int(xs[i] // 10000), int(ys[i] // 10000)), ()):
+                    if x0 <= xs[i] <= x1 and y0 <= ys[i] <= y1:
+                        byfile.setdefault(f, []).append(i)
+            batch(byfile, code)
+
+    lidar = [s for _, s, _ in ORDER if s in SOURCES and s != 'FABDEM']
+    for source in lidar:                            # each in its own country
+        if todo.any():
+            inside = np.zeros(len(xs), bool)
+            for g in home_outlines(HOME[source]):
+                inside |= shapely.contains_xy(g, xs, ys)
+            one(source, inside)
+    everywhere = np.ones(len(xs), bool)
+    for source in lidar:                            # then wherever none is at home
+        if todo.any():
+            one(source, everywhere)
     return out
 
 
@@ -617,16 +726,24 @@ def fingerprinter(x0, y0, res):
                       to_pl=Transformer.from_crs(CRS, 'EPSG:2180', always_xy=True),
                       systems={s: height_system(s) for _, s, _ in ORDER})
         bounds = (x0 + (c - m) * res, y0 - (b + m) * res, x0 + (e + m) * res, y0 - (a - m) * res)
-        parts = []
+        parts, read_ = [], []
         # in the reader's order, each source the window reads: how (resampling, height system), then its files
         for code, source, resampling in ORDER:
             if source in SOURCES:
                 fs = files(st, source, bounds)
                 if fs:
+                    read_.append(source)
                     parts.append(f'{source} {code} {resampling} {st["systems"][source]}')
                     parts += [f'{source} {_stat(f)}' for f, _ in fs]
         if not parts:
             return None
+        lidar = [s for s in read_ if s != 'FABDEM']
+        if len(lidar) > 1:          # the reader's HOME rule decides this window: its code and outlines key it
+            import inspect
+            import hashlib
+            parts.append('home ' + hashlib.sha256((inspect.getsource(at_home) + inspect.getsource(home_outlines)
+                                                   + repr(HOME)).encode()).hexdigest()[:16])
+            parts += [f'home {_stat(home_file(c))}' for s in lidar for c in HOME[s]]
         parts += [f'sea {_stat(wbm_tile(la, lo))}' for la, lo in degrees(st, bounds)]
         return '\n'.join(parts)
     return fingerprint
@@ -769,7 +886,7 @@ def main():
     cells = np.concatenate([rec['top'], rec['col'][rec['col'] >= 0]])
     rr, cc = np.divmod(cells, W)
     xs, ys = x0 + (cc + 0.5) * a.res, y0 - (rr + 0.5) * a.res
-    codes = joint_grid.sources_at(a.grid, xs, ys) if a.grid else sources_at(xs, ys)
+    codes = joint_grid.sources_at(a.grid, xs, ys) if a.grid else sources_at(xs, ys, a.jobs)
     src_code = dict(zip(cells.tolist(), codes.tolist()))
     src_of = lambda g: NAMES[src_code[int(g)]]
     prom = np.where(rec['col'] >= 0, rec['hz'] - rec['cz'], rec['hz'])

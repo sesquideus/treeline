@@ -38,6 +38,36 @@ class OrderTests(unittest.TestCase):
             self.assertEqual(joint.HEIGHTS[k] is None, k.startswith('IT-') or k == 'LU', k)
 
 
+class HomeTests(unittest.TestCase):
+    def test_every_lidar_source_has_a_country_with_an_outline(self):
+        for _, k, _ in joint.ORDER:
+            if k == 'FABDEM':
+                self.assertNotIn(k, joint.HOME)
+                continue
+            self.assertIn(k, joint.HOME)
+            for c in joint.HOME[k]:
+                self.assertTrue(os.path.exists(joint.home_file(c)), c)
+
+    def test_a_window_is_filled_by_its_own_country_first(self):
+        # two sources over one window: the one ORDER puts first wins only beyond the other's country
+        from rasterio.transform import from_origin
+        import shapely
+        joint._HOMES['xa'] = shapely.box(0, 0, 10, 10)
+        joint._HOMES['xb'] = shapely.box(10, 0, 20, 10)
+        try:
+            joint.HOME.update(A=('xa',), B=('xb',))
+            tr = from_origin(0, 10, 1, 1)
+            a, b = joint.at_home({}, 'A', (0, 0, 20, 10), tr, 10, 20), joint.at_home({}, 'B', (0, 0, 20, 10), tr, 10, 20)
+            self.assertTrue(a[:, :10].all() and not a[:, 10:].any())
+            self.assertTrue(b[:, 10:].all() and not b[:, :10].any())
+            self.assertIsNone(joint.at_home({}, 'FABDEM', (0, 0, 20, 10), tr, 10, 20))
+        finally:
+            for k in ('A', 'B'):
+                joint.HOME.pop(k)
+            for k in ('xa', 'xb'):
+                joint._HOMES.pop(k)
+
+
 class CellsTests(unittest.TestCase):
     def test_files_meeting_the_window_each_once_in_order(self):
         a, b, c = (0, 0, 15000, 5000, 'a'), (12000, 0, 13000, 1000, 'b'), (30000, 0, 31000, 1000, 'c')

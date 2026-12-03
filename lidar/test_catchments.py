@@ -169,6 +169,15 @@ class EngineTests(unittest.TestCase):
             with self.subTest(tile=tile):
                 self.check(z, tile)
 
+    def test_a_ditch_beside_a_seam(self):
+        # one cell of no data between two fields, along a tile's edge: no pass across it (it joined them at -1000)
+        z = smooth_hills(64, 64, 3)
+        z[:, 31] = NO_DATA
+        for tile in (64, 32, 16, 8, 4):
+            with self.subTest(tile=tile):
+                rec, _, _ = self.check(z, tile)
+                self.assertFalse((rec['cz'][rec['col'] >= 0] <= NO_DATA).any(), 'no key col on no data')
+
     def test_below_sea_level(self):
         # polders: ground below 0 is ground, holes in it no data; a col below 0 gives more prominence than height
         z = smooth_hills(60, 60, 13) - 120

@@ -899,6 +899,8 @@ def seam_passes(cells, W, H, rg, rz, rrep, rlab):
         zv = rz[iv]
         p_z[i] = zv
         p_own[i] = rrep[iv]
+        if zv <= NO_DATA:            # a hole on the seam joins nothing: across it no ground connects
+            continue
         r = v // W
         c = v - r * W
         j = -1
@@ -1250,45 +1252,87 @@ def _gather_store(st, hashes, tile, W, tile_stats, log=None, cache_bytes=8 << 30
             held[0] -= sum(a.nbytes for a in old)
         return t
 
-    out = rec['far'].copy()
-    hit = np.zeros(len(out), np.bool_)
-    active = np.flatnonzero(out >= 0)
-    rounds = 0
-    while len(active):
-        rounds += 1
-        if rounds > nfwd + 1:
-            raise ValueError('a cycle in the forwarding')
-        x = out[active]
-        r, c = np.divmod(x, W)
-        moved = np.zeros(len(active), np.bool_)
-        for level, hs in enumerate(hashes):
-            size = tile << level
-            bi, bj = r // size, c // size
-            todo = np.flatnonzero(~moved)
-            if not len(todo):
-                break
-            order = todo[np.lexsort((bj[todo], bi[todo]))]
-            cut = np.flatnonzero(np.diff(bi[order]) | np.diff(bj[order])) + 1
-            for grp in np.split(order, cut):
-                h = hs.get((int(bi[grp[0]]), int(bj[grp[0]])))
-                if h is None:
-                    continue
-                k, v, w = table(h)
-                if not len(k):
-                    continue
-                i = np.minimum(np.searchsorted(k, x[grp]), len(k) - 1)
-                found = k[i] == x[grp]
-                g, i = grp[found], i[found]
-                out[active[g]] = v[i]
-                hit[active[g]] |= w[i]
-                moved[g] = True
-        active = active[moved]
-        active = active[out[active] >= 0]
-    if log:
-        log(f'resolved in {rounds} rounds')
+    out, hit = _resolve_store(table, hashes, tile, W, rec['far'], nfwd, log)
     rec['far'], rec['weak'] = out, hit | rec.pop('contested')
     srt = np.argsort(rec['top'])
     return {k: v[srt] for k, v in rec.items()}, nfwd
+
+
+def _resolve_store(table, hashes, tile, W, far, nfwd, log=None):
+    """
+    Follows each label of `far` through the blocks' forwarding (`table(h)`: a block's keys sorted, their
+    values, weak flags) to its end: in the tile holding its cell, else in that tile's blocks above it, level
+    by level; found, on from the new label's tile. Returns the ends and whether any step was weak.
+
+    Block by block, not label by label: the labels waiting at a block are looked up together, and in a tile
+    followed on while they stay in it, so each block's table is loaded about once a sweep however long the
+    chains are (round by round, a chain of a thousand steps loaded the tables of a thousand rounds).
+    """
+    depth = len(hashes) - 1
+    out = far.copy()
+    hit = np.zeros(len(out), np.bool_)
+    pend = [dict() for _ in hashes]          # level -> (bi, bj) -> [arrays of indices into out]
+
+    def push(level, idx):
+        if not len(idx):
+            return
+        r, c = np.divmod(out[idx], W)
+        size = tile << level
+        bi, bj = r // size, c // size
+        order = np.lexsort((bj, bi))
+        idx, bi, bj = idx[order], bi[order], bj[order]
+        cut = np.flatnonzero(np.diff(bi) | np.diff(bj)) + 1
+        for grp, i, j in zip(np.split(idx, cut), bi[np.r_[0, cut]], bj[np.r_[0, cut]]):
+            pend[level].setdefault((int(i), int(j)), []).append(grp)
+
+    push(0, np.flatnonzero(out >= 0))
+    steps = sweeps = loads = 0
+    while any(pend):
+        sweeps += 1
+        for level in range(depth + 1):
+            for key in sorted(pend[level]):
+                idx = np.concatenate(pend[level].pop(key))
+                h = hashes[level].get(key)
+                if h is None:
+                    if level < depth:
+                        push(level + 1, idx)
+                    continue
+                k, v, w = table(h)
+                loads += 1
+                if not len(k):
+                    if level < depth:
+                        push(level + 1, idx)
+                    continue
+                local = 0
+                while len(idx):
+                    x = out[idx]
+                    i = np.minimum(np.searchsorted(k, x), len(k) - 1)
+                    found = k[i] == x
+                    if level < depth:
+                        push(level + 1, idx[~found])
+                    idx, i = idx[found], i[found]
+                    out[idx] = v[i]
+                    hit[idx] |= w[i]
+                    steps += len(idx)
+                    if steps > nfwd + len(out):
+                        raise ValueError('a cycle in the forwarding')
+                    idx = idx[out[idx] >= 0]
+                    if level:                       # a merged block: on from the new label's tile
+                        push(0, idx)
+                        break
+                    r, c = np.divmod(out[idx], W)
+                    here = (r // tile == key[0]) & (c // tile == key[1])
+                    push(0, idx[~here])
+                    idx = idx[here]
+                    local += 1
+                    if local > len(k) + 1:
+                        raise ValueError('a cycle in the forwarding')
+        if log and not sweeps & (sweeps - 1):     # sweeps 1, 2, 4, 8, …
+            log(f'sweep {sweeps}: {sum(len(g) for p in pend for gs in p.values() for g in gs)} labels on, '
+                f'{loads} tables loaded, {steps} steps')
+    if log:
+        log(f'resolved in {sweeps} sweeps, {loads} tables loaded')
+    return out, hit
 
 
 # ------------------------------------------------------------------ kept blocks: runs that grow
@@ -1376,14 +1420,25 @@ class Store:
 
 
 def engine_fingerprint():
-    """ The engine's code that decides a block, hashed: a change makes every kept block stale. """
+    """ The engine's code that decides a tile, hashed into every block's name: a change makes every kept block
+    stale. The code only merges run is `merge_fingerprint`'s. """
     import hashlib
     import inspect
     fs = (label_tile, tile_passes, fragile_labels, reduce_core, edge_times, representatives, resolve, keep_passes, pass_order,
-          is_edge, in_ring, reduce_block, flood_tile, seam_passes, merge, _above, _find, _store_tile_job,
-          _store_merge_job, _ring_mask, resolve_table, remap_keep, climb_labels, tile_nodes, ring_cells)
+          is_edge, in_ring, reduce_block, flood_tile, _above, _find, _store_tile_job, _ring_mask, resolve_table,
+          remap_keep, climb_labels, tile_nodes, ring_cells)
     parts = [inspect.getsource(getattr(f, 'py_func', f)) for f in fs] + [f'PASS_SLOTS = {PASS_SLOTS}']
     return hashlib.sha256('\n'.join(parts).encode()).hexdigest()[:16]
+
+
+def merge_fingerprint():
+    """ The code only merges run, hashed into the merged blocks' names and not the tiles': a change to it merges
+    again (minutes) without flooding a tile again (hours). Until 2026-12-02 it was in `engine_fingerprint`; the
+    tiles kept then were given their new names as hard links (products/alps-de-nl-2026-12-01/rekey.py). """
+    import hashlib
+    import inspect
+    fs = (merge, seam_passes, _store_merge_job)
+    return hashlib.sha256('\n'.join(inspect.getsource(getattr(f, 'py_func', f)) for f in fs).encode()).hexdigest()[:16]
 
 
 #: the eight neighbours of a tile, in the order of the mask `run_store` hands a tile
@@ -1454,6 +1509,7 @@ def run_store(read, fingerprint, store, H, W, tile, thr=THRESHOLD, tiles=None, s
     top = depth == 0
     sel = set(tiles) if tiles is not None else {(i, j) for i in range(ti) for j in range(tj)}
     base = f'{engine_fingerprint()}|{salt}|{H}|{W}|{tile}|{float(thr)!r}'
+    mbase = merge_fingerprint()
     sha = lambda s: hashlib.sha256(s.encode()).hexdigest()[:32]
 
     def bounds(level, k):
@@ -1489,7 +1545,7 @@ def run_store(read, fingerprint, store, H, W, tile, thr=THRESHOLD, tiles=None, s
         for p, kids in groups.items():
             kids.sort()
             children[level][p] = [h for _, h in kids]
-            hashes[level][p] = sha(f'B|{base}|{level}|{p}|' + ' '.join(f'{k}:{h}' for k, h in kids))
+            hashes[level][p] = sha(f'B|{base}|{mbase}|{level}|{p}|' + ' '.join(f'{k}:{h}' for k, h in kids))
     stats = dict(tiles=[], levels=[], selected=len(sel), with_data=len(hashes[0]))
     todo = [k for k in keys if k in hashes[0] and not st.has(hashes[0][k])]
     stats['flooded'] = len(todo)
