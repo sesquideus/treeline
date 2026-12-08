@@ -3,14 +3,20 @@ A `joint.py` run against the database, read only: where the two disagree, for a 
 
     RUN=RUN.json OUT=DIR [COUNTRIES=sk,cz,at] [P_NEW=30] uv run python manage.py shell < lidar/joint_db.py
 
-Every database summit in COUNTRIES (and within the run's data) is matched to the run's top: the nearest within 600 m at its
-height (EGM2008, within 3 m: a list's coordinates can be hundreds of metres off, and the nearest top then a bump beside the
-summit), else the nearest within 30 m. Then, for each pair:
+Every database summit in COUNTRIES (and within the run's data) is matched to the run's top it stands for, one top to one
+summit, the best pairs first (`candidates`): by distance, height (EGM2008) and prominence together, each as far as the
+point's source can be off. A list's coordinates can be hundreds of metres off, and the nearest top then a bump beside the
+summit or the lower of twin tops; a model's summit is a few cells off and cut down, and the bump at its height is the
+wrong top. A summit below the run's threshold (a P10 summit in a P30 run) is matched only to a top on its own cell, and counted
+as `below_threshold` without one: it is neither missing nor a duplicate. Then, for each pair:
 - height: the database's altitude in EGM2008 against the lidar's top (a summit with no EGM2008
   altitude is compared as stored, and says so);
 - prominence and key col: only where the run settles the top (its ground stays inside the data);
 - parent: only where the run proves it (`parent_proven`: no data beyond can change it).
-And the other way: settled tops of P >= P_NEW with no database summit within 300 m.
+And the other way: settled tops of P >= P_NEW with no database summit within 300 m; where a database summit within
+1.5 km carries a like prominence (within a factor of 2) while standing on a lesser top, the top is listed as
+`borrowed` with that summit instead (the summit is in the database, under a neighbour's name and position), and the
+summit's entries in the other lists say `borrowed`.
 
 Writes DIR/compare.json: `stats`, and one list per kind of difference, the largest first.
 """
@@ -58,6 +64,7 @@ class Near:
 
 run = json.load(open(RUN))
 tops = run['summits']
+THRESHOLD = min(t['prom'] for t in tops)        # the run's threshold, as its smallest top shows it
 for t in tops:
     t['country'] = COUNTRY_OF.get(t['source'], t['source'])
 top_near = Near(tops, lambda t: tuple(t['top']))
@@ -84,11 +91,91 @@ out = collections.defaultdict(list)
 claimed = {}
 pairs = []
 stats = collections.Counter()
+from scipy.spatial import cKDTree  # noqa: E402
+
+xy = lambda at: (at[1] * 111320 * math.cos(math.radians(at[0])), at[0] * 110574)
+top_tree = cKDTree([xy(t['top']) for t in tops])
+is_model = lambda t: t['source'] in ('GEDTM30', 'FABDEM')
+
+
+def like(a, b):
+    """How far apart two prominences are, as a factor (0: the same; ln 2 ≈ 0.69: twice)."""
+    return abs(math.log((a + 20) / (b + 20)))
+
+
+MODEL_SRC = ('GEDTM30', 'Copernicus', 'FABDEM')
+LIDAR_SRC = ('ALS-DGM', 'DMR ', 'DGM1', 'NMT ', 'swissALTI3D', 'LiDAR', 'DTM', 'AHN', 'LSS DMR1')
+
+
+def kind_of(s):
+    """Where a database point came from: a model (a 30 m cell, its summit cut down), a lidar, or a list."""
+    n = s.point.source.name if s.point.source_id else ''
+    return 'model' if n.startswith(MODEL_SRC) else 'lidar' if n.startswith(LIDAR_SRC) else 'list'
+
+
+def candidates(s):
+    """
+    The run's tops this database summit may stand for, each with a cost (lower is better):
+    - from the lidar: within 30 m, or within 600 m at its height (3 m);
+    - from a model: within 1 km, at most 15 m lower than the model and at most 150 m higher (the model cuts
+      sharp summits down and misplaces them by a few cells; the bump beside a top that has the model's height is
+      the wrong one), best the highest at a like prominence;
+    - from a list: within 30 m, within 600 m at its height (3 m; 30 m where the run is on the model), or, at P >= 100
+      and a like prominence (within a factor of 2), within 600 m whatever its height or within 1.5 km (2.5 km on the
+      model) at its height (a list's point on the lower of twin tops).
+    """
+    at, (h, _), p, k = pos(s), egm(s.point), s.prominence, kind_of(s)
+    out = []
+    low = p is not None and p < THRESHOLD       # below the run's threshold it has no top of its own: only its cell
+    for i in top_tree.query_ball_point(xy(at), SAME if low else 2500):
+        t = tops[i]
+        d, dh = dist(at, t['top']), t['h'] - h
+        lp = like(t['prom'], p) / math.log(2) if p is not None else 0
+        if k == 'lidar':
+            if d <= SAME or abs(dh) <= SAME_H and d <= FAR:
+                out.append((d / FAR + abs(dh) / SAME_H + lp, i))
+        elif k == 'model':
+            if d <= 1000 and -15 <= dh <= 150:
+                out.append((d / FAR + lp + max(0, -dh) / 5 + max(0, dh) / 150, i))
+        else:
+            tol = 30 if is_model(t) else SAME_H
+            twin = p is not None and p >= 100 and lp <= 1 and (d <= FAR or abs(dh) <= tol and d <= (2500 if is_model(t) else 1500))
+            if d <= SAME or abs(dh) <= tol and d <= FAR or twin:
+                out.append((d / FAR + min(abs(dh) / tol, 3) + lp, i))
+    return out
+
+
+# one top to one summit, the best pairs first: a summit whose top went to a better pair takes its next best
+cand = {s.pk: candidates(s) for s in summits}
+order = sorted((c, s.pk, i) for s in summits for c, i in cand[s.pk])
+taken, best_of, second = {}, {}, {}
+for c, pk, i in order:
+    if pk in best_of:
+        continue
+    if i in taken:
+        second.setdefault(pk, i)          # its best top went to another summit: a duplicate, if nothing else is left
+        continue
+    taken[i], best_of[pk] = pk, i
+by_pk = {s.pk: s for s in summits}
+dupes = collections.defaultdict(list)
+for pk, i in second.items():
+    if pk not in best_of:
+        dupes[i].append(by_pk[pk])
+
+
+def match(s):
+    return tops[best_of[s.pk]] if s.pk in best_of else None
+
+
 for s in summits:
-    h, _ = egm(s.point)
-    c = [t for t in top_near.all(pos(s), FAR) if abs(t['h'] - h) <= SAME_H]
-    t = c[0] if c else top_near(pos(s), SAME)
+    t = match(s)
     how = 'at' if t is not None and dist(pos(s), t['top']) <= SAME else 'moved'
+    if t is None and s.prominence is not None and s.prominence < THRESHOLD:
+        stats['below_threshold'] += 1       # the run lists no top under its threshold (a P10 summit in a P30 run)
+        continue
+    if t is None and s.pk in second:
+        stats['duplicate'] += 1             # listed under two_summits_one_top
+        continue
     if t is None:
         near = top_near(pos(s), 150)
         h, ok = egm(s.point)
@@ -96,8 +183,14 @@ for s in summits:
                    for dy in (-0.02, -0.01, 0, 0.01, 0.02) for dx in (-0.02, -0.01, 0, 0.01, 0.02)):
             stats['outside_the_data'] += 1         # no top of the run within about 1.5 km
             continue
+        # a point far off its mountain: the most prominent top within 2.5 km at its height, for a person to confirm
+        far = [tops[i] for i in top_tree.query_ball_point(xy(pos(s)), 2500)
+               if abs(tops[i]['h'] - h) <= (30 if is_model(tops[i]) else SAME_H)]
+        far = max(far, key=lambda t: t['prom'], default=None)
         out['no_top'].append(dict(summit=label(s), alt=h, egm2008=ok, prom=s.prominence, nearest=None if near is None else dict(
-            at=near['top'], m=round(dist(pos(s), near['top'])), h=near['h'], prom=near['prom'], border=near['border'])))
+            at=near['top'], m=round(dist(pos(s), near['top'])), h=near['h'], prom=near['prom'], border=near['border']),
+            at_its_height=None if far is None else dict(at=far['top'], m=round(dist(pos(s), far['top'])), h=far['h'],
+                                                        prom=far['prom'], source=far['source'])))
         continue
     claimed.setdefault(tuple(t['top']), []).append(s)
     pairs.append((s, t, how))
@@ -150,16 +243,43 @@ for s, t, how in pairs:
                                           at=pt['top'], h=pt['h'], prom=pt['prom'],
                                           db=None if want == 'not in the database' else want)))
 # the same top claimed by two database summits: duplicates
+for i, ss in dupes.items():
+    claimed.setdefault(tuple(tops[i]['top']), []).extend(ss)
 for k, ss in claimed.items():
     if len(ss) > 1:
         out['two_summits_one_top'].append(dict(top=list(k), h=by_pos[k]['h'], prom=by_pos[k]['prom'],
                                                summits=[label(s) for s in ss]))
 # settled tops nobody in the database stands on
 missing = collections.Counter()
+paired_top = {s.pk: t for s, t, _ in pairs}
+borrowed = set()
+db_tree = cKDTree([xy(pos(x)) for x in summits])
+
+
+def db_tree_near(at, r):
+    return [summits[i] for i in db_tree.query_ball_point(xy(at), r)]
+
+
 for t in tops:
     if t['border'] or t['prom'] < P_NEW or tuple(t['top']) in claimed:
         continue
     if db_near(tuple(t["top"]), 300):
+        continue
+    # its prominence carried by a database summit nearby that stands on a lesser top (the model's run attached a
+    # mountain's prominence to the nearest named peak): the summit is in the database, under a neighbour's name
+    carrier = min((x for x in db_tree_near(t['top'], 1500)
+                   if x.prominence is not None and like(x.prominence, t['prom']) <= math.log(2)
+                   and (x.pk not in paired_top or paired_top[x.pk]['prom'] < x.prominence / 2)),
+                  key=lambda x: dist(pos(x), t['top']), default=None)
+    if carrier is not None:
+        own = paired_top.get(carrier.pk)
+        borrowed.add(carrier.pk)
+        if t['prom'] >= 100:
+            out['borrowed'].append(dict(at=t['top'], h=t['h'], prom=t['prom'], source=t['source'], parent_proven=t['parent_proven'],
+                                        summit=label(carrier), alt=egm(carrier.point)[0], db_prom=round(carrier.prominence, 2),
+                                        m=round(dist(pos(carrier), t['top'])),
+                                        own_top=None if own is None else dict(at=own['top'], h=own['h'], prom=own['prom'],
+                                                                              m=round(dist(pos(carrier), own['top']), 1))))
         continue
     band = '1000+' if t['prom'] >= 1000 else '300+' if t['prom'] >= 300 else '100+' if t['prom'] >= 100 else f'{P_NEW:g}+'
     missing[(t['country'], band)] += 1
@@ -170,6 +290,11 @@ order = {'height': lambda x: -abs(x['dh']), 'prominence': lambda x: -abs(x['dp']
          'parent': lambda x: -(x['prom'] or 0), 'not_in_db': lambda x: -x['prom'], 'off_its_top': lambda x: -x['m'],
          'no_top': lambda x: -(x['prom'] or 0), 'unsettled_p100': lambda x: -x['prom'],
          'two_summits_one_top': lambda x: -x['prom']}
+for k in ('prominence', 'key_col', 'parent', 'height', 'off_its_top'):    # the same summit's other lists: say why
+    for x in out[k]:
+        if x['summit']['pk'] in borrowed:
+            x['borrowed'] = True
+order['borrowed'] = lambda x: -x['prom']
 for k, f in order.items():
     out[k].sort(key=f)
 st = dict(run=RUN, countries=COUNTRIES, database=len(summits), run_tops=len(tops),
