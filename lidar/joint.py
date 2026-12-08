@@ -478,6 +478,51 @@ def in_cells(cells, bounds):
     return out
 
 
+#: PL (KRON86) over PLE (EVRF2007) where PL is more than ROCK_UP m higher, in a patch of at most ROCK_AREA m² whose top
+#: stands above all the terrain within ROCK_R m: rocks on a summit, which the newer survey classed off the ground
+#: (Szczeliniec Wielki 912.2 in PLE, 921.6 in PL; Ostróg 628.1 / 639.3; the user, 2026-12-05). PLE drops whole rock
+#: formations: Szczeliniec's labyrinth 1.3 and 2.9 ha up to 30 m, Ostróg 0.4 ha up to 13 m, Zielona Góra's 0.05 ha 20 m.
+#: A heap built since the old survey is higher in PLE, a building lower than what is around it: those stay as PLE has
+#: them. A hilltop quarried away since would pass: the tops PL gives inside PLE's coverage are the run's KRON86 tops.
+ROCK_UP, ROCK_AREA, ROCK_R = 1.0, 50000.0, 30.0
+
+
+def ple_highest(part, fs, tr, resampling):
+    """ Where PLE's sheets overlap, the highest of them, in place (the reader takes the newest first): a newer sheet
+    misses a top an older one has (Kanasówka 507.4 against 510.9, Wroczeń 495.2 against 497.9). """
+    import rasterio
+    if len(fs) < 2:
+        return
+    for f, nodata in fs:
+        with rasterio.open(f) as d:
+            one = np.full(part.shape, np.nan, np.float32)
+            _warp_into(d, one, tr, resampling, nodata=nodata)
+        one[~np.isfinite(one) | (one <= -100) | (one > 1e4)] = np.nan
+        np.fmax(part, one, out=part)
+
+
+def pl_rocks(z, src, kept, res):
+    """ The rocks of PL over PLE (ROCK_UP, ROCK_AREA, ROCK_R), in place, both in EGM2008. """
+    from scipy import ndimage
+    ple, pl = kept.get('PLE'), kept.get('PL')
+    if ple is None or pl is None:
+        return
+    up = (src == 5) & np.isfinite(pl) & (pl > z + ROCK_UP)
+    if not up.any():
+        return
+    lab, n = ndimage.label(up, structure=np.ones((3, 3), bool))
+    idx = np.arange(1, n + 1)
+    area = ndimage.sum(up, lab, idx) * res * res
+    top = ndimage.maximum(pl, lab, idx)
+    k = 2 * int(round(ROCK_R / res)) + 1
+    around = ndimage.maximum_filter(np.where(np.isfinite(z), z, -1e9), size=k)
+    ok = np.zeros(n + 1, bool)
+    ok[1:] = (area <= ROCK_AREA) & (top >= ndimage.maximum(around, lab, idx))
+    take = ok[lab] & up
+    z[take] = pl[take]
+    src[take] = 3
+
+
 def reader(x0, y0, res):
     """ `read(a, b, c, e)` for the grid with top-left corner (x0, y0) and `res` m cells. """
 
@@ -509,6 +554,7 @@ def reader(x0, y0, res):
         lidar = [r for r in read_ if r[1] != 'FABDEM']
         homes = len(lidar) > 1
         later = []
+        kept = {}  # per tile: polish
         for code, source, resampling, fs in read_:
             if source == 'FABDEM' and not np.isnan(z).any():
                 continue
@@ -524,9 +570,11 @@ def reader(x0, y0, res):
                     if source == 'FABDEM':      # a degree with no tile: the sea
                         continue
                     raise
+            if source == 'PLE': ple_highest(part, fs, tr, getattr(Resampling, resampling))  # per tile: polish
             part[~np.isfinite(part) | (part <= -100) | (part > 1e4)] = np.nan
             if source != 'FABDEM':
                 part = part + correction(st, source, wx0, wy0, res, h, w)
+            if source in ('PLE', 'PL'): kept[source] = part  # per tile: polish
             if homes and source != 'FABDEM':
                 fill(part, code, at_home(st, source, bounds, tr, h, w))
                 later.append((part, code))
@@ -537,6 +585,7 @@ def reader(x0, y0, res):
                 fill(part, code)
         for p, c in later:
             fill(p, c)
+        pl_rocks(z, src, kept, res)  # per tile: polish
         # the sea: the ocean's cells the lidar has low (tidal flats), and the model's
         low = np.isfinite(z) & ((z <= TIDE) | (src == 4))
         if low.any():
@@ -744,6 +793,11 @@ def fingerprinter(x0, y0, res):
             parts.append('home ' + hashlib.sha256((inspect.getsource(at_home) + inspect.getsource(home_outlines)
                                                    + repr(HOME)).encode()).hexdigest()[:16])
             parts += [f'home {_stat(home_file(c))}' for s in lidar for c in HOME[s]]
+        if 'PLE' in read_:          # Poland's sheets and rocks (ple_highest, pl_rocks) decide this window
+            import inspect
+            import hashlib
+            parts.append('polish ' + hashlib.sha256((inspect.getsource(ple_highest) + inspect.getsource(pl_rocks)
+                                                     + repr((ROCK_UP, ROCK_AREA, ROCK_R))).encode()).hexdigest()[:16])
         parts += [f'sea {_stat(wbm_tile(la, lo))}' for la, lo in degrees(st, bounds)]
         return '\n'.join(parts)
     return fingerprint
@@ -778,6 +832,8 @@ def code_fingerprint():
     import catchments
     parts = [inspect.getsource(f) for f in (reader, _warp, _warp_into, correction, drop_islands, AsGiven, ocean,
                                             degrees, catchments.despike, catchments.heights)]
+    # the reader's lines marked "per tile" are keyed by the tiles they act on (fingerprinter), not every tile
+    parts[0] = ''.join(ln for ln in parts[0].splitlines(keepends=True) if '# per tile' not in ln)
     parts += [repr(v) for v in (ISLAND, CRS, catchments.SPIKE, catchments.MODEL, NO_DATA, TIDE, rasterio.__gdal_version__,
                                 pyproj.proj_version_str)]
     return hashlib.sha256('\n'.join(parts).encode()).hexdigest()[:16]
