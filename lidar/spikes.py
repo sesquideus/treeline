@@ -157,7 +157,7 @@ def units(key, near=None):
         files = {p: v for p, v in files.items() if v[0] < x + k and v[2] > x - k and v[1] < y + k and v[3] > y - k}
     out = []
     for p, (x0, y0, x1, y1) in sorted(files.items()):
-        big = os.path.getsize(p) > 200e6       # a tile is a few MB; only a whole-region file is opened to be windowed
+        big = is_big(p)       # a tile is a few MB; only a whole-region file is opened to be windowed
         if big:
             with rasterio.open(p) as s:
                 H, W = s.height, s.width
@@ -262,6 +262,16 @@ def interpolate(z, kill, nodata):
 
 
 BIG = 200e6     # bytes: a file larger is patched in place, window by window (Slovakia's one file, Austria's 50 km tiles)
+BIG_CELLS = 1e8     # cells: so is one this large however well it compresses (8 December: Austria's mostly empty 50 km
+                    # tiles, 2.5e9 cells in 14-190 MB, were read whole, 60 GB, and the scan ran away)
+
+
+def is_big(p):
+    import rasterio
+    if os.path.getsize(p) > BIG:
+        return True
+    with rasterio.open(p) as s:
+        return s.width * s.height > BIG_CELLS
 
 
 def _mask_dir(tiles_dir):
@@ -428,7 +438,7 @@ def fix(scan_file, originals, write, tall=None, low_slope=None, keep=None):
         if write and did(f):
             print(f'{f}: filled since the scan, skipped', flush=True)
             continue
-        if os.path.getsize(f) > BIG:
+        if is_big(f):
             n = _fix_big(f, rs, kept.get(f, ()), originals, write, log)
             total += n
             _write_log(log)
