@@ -19,7 +19,8 @@ from mountains.models import NamedPoint, Summit
 D = os.environ['OUT']
 O = os.path.join(D, 'discrepancies')
 os.makedirs(O, exist_ok=True)
-fixes = json.load(open(os.path.join(D, 'changeset-fixes.json')))
+fixes = dict(points=json.load(open(os.path.join(D, 'changeset-points.json')))['points'],
+             relinks=json.load(open(os.path.join(D, 'changeset-relinks.json')))['relinks'])
 merges = json.load(open(os.path.join(D, 'changeset-merges.json')))['merges']
 new = json.load(open(os.path.join(D, 'changeset-summits.json')))['summits']
 review = json.load(open(os.path.join(D, 'review.json')))

@@ -6,9 +6,9 @@ for what needs a person. `catchments_db.py` for a joint run over several countri
         uv run python manage.py shell < lidar/joint_changesets.py
 
 The database's summits in COUNTRIES are checked; new summits of P >= P_MIN are added where the run's
-top stands on the data of a country in NEW (default: COUNTRIES). Writes DIR/changeset-summits.json
-(new summits: apply first), DIR/changeset-fixes.json (heights, positions, key cols, parents) and
-DIR/review.json. Run it again after applying until it finds nothing.
+top stands on the data of a country in NEW (default: COUNTRIES). Writes, to apply in this order,
+DIR/changeset-points.json (heights, positions), DIR/changeset-summits.json (new summits),
+DIR/changeset-relinks.json (key cols, parents) and DIR/changeset-merges.json; and DIR/review.json. Run it again after applying until it finds nothing.
 
 Heights: the run's are EGM2008. A point takes its country's datum, the defaults the user chose:
 Bpv in Slovakia and Czechia and on their borders (converted through the national grids, never a
@@ -279,6 +279,17 @@ for t in tops:
 by_pos = {tuple(t['top']): t for t in tops}
 top_near = Near(tops, lambda t: t['top'])
 peak_near = Near(peaks, lambda p: (p['lat'], p['lon']))
+# Tops with their key col within NEEDLE that are real all the same: rock towers the user checked by hand (2026-12-09).
+# No rule: a top beside a named tower is as often a sliver of cliff at its foot, the tower itself stripped from the
+# ground model, and lower than the peak by tens of metres. [lat, lon, name]; a top within 5 m counts.
+TOWERS = [
+    (45.2478101, 6.7681966, 'Monolithe de Sardières'),
+    (49.2459719, 19.021781, 'Veľká Sokolia veža'),
+]
+
+
+def tower(t):
+    return any(dist(tuple(t['top']), (la, lo)) <= 5 for la, lo, _ in TOWERS)
 
 summits = list(Summit.objects.with_prominence().select_related(
     'point__source', 'point__altitude_datum', 'key_col__point__source', 'key_col__point__altitude_datum',
@@ -397,7 +408,7 @@ def parent_ref(t, proven=True):
     if s is not None and egm(s.point) > t['h']:         # higher than the child, as a parent must be
         return dict(pk=s.pk, name=s.point.name)
     no_ground_ = no_ground(pt['top'])
-    if not (pt['model'] or s is not None or no_ground_ or ('col' in pt and dist(pt['top'], pt['col']) < NEEDLE and tuple(pt['top']) not in ADMIT)):
+    if not (pt['model'] or s is not None or no_ground_ or ('col' in pt and dist(pt['top'], pt['col']) < NEEDLE and not tower(pt))):
         return dict(new=ensure(pt, 'the parent of a summit there'))
     # No new summit beyond the lidar, nor where the database may hold it: the next one up the run's chain,
     # higher and more prominent still, rather than none (a summit lacks a parent only at the border).
@@ -705,7 +716,7 @@ for t in sorted(tops, key=lambda t: -t['p']):
         review['a top listed as no ground (not added)'].append(dict(top=t['top'], h=t['h'], p=t['p']))
         continue
     if t['p'] < p_min(t) or t['border'] or t['model'] or t['country'] not in NEW or \
-            ('col' in t and dist(t['top'], t['col']) < NEEDLE and tuple(t['top']) not in ADMIT):
+            ('col' in t and dist(t['top'], t['col']) < NEEDLE and not tower(t)):
         continue
     if tuple(t['top']) in claimed or db_near(tuple(t['top']), SAME) is not None:
         continue
@@ -879,18 +890,27 @@ for l in relinks:
         l['parent']['was'] = final(summit_point[l['parent']['pk']])
 for e in new.values():
     if e['parent'] and 'pk' in e['parent']:
-        e['parent']['was'] = where[summit_point[e['parent']['pk']]]
+        e['parent']['was'] = final(summit_point[e['parent']['pk']])     # the points go in first (2026-12-09)
 
 # A new summit exactly as high as its parent (a tie at the centimetre): the database wants the parent
 # higher, and a summit left without one is worse than a tie broken the wrong way. 1 cm lower, said so.
-alt_of = {s.pk: s.point.altitude for s in summits}
+# The parent's height as it will stand: re-measured by this changeset (the points go in first), else as it is.
+# 2026-12-09: compared with the old height, a summit under a parent the lidar raised was pushed down to it.
+remeasured = {x['point']: x['altitude'] for x in points}
+alt_of = {s.pk: remeasured.get(s.point_id, s.point.altitude) for s in summits}
+key_of = {x['key']: x for x in new.values()}
 ties = 0
 for e in sorted(new.values(), key=lambda e: -e['altitude']):     # parents first: a lowered one counts
     par = e['parent']
     if not par:
         continue
-    pa = new[next(k for k, x in new.items() if x['key'] == par['new'])]['altitude'] if 'new' in par else alt_of[par['pk']]
-    if e['altitude'] >= pa:
+    pa = key_of[par['new']]['altitude'] if 'new' in par else alt_of[par['pk']]
+    if e['altitude'] >= pa + 0.005:
+        # above its parent, not a tie: that parent is wrong for it, and lowering the summit would be worse
+        review['new summit above its parent (parent left out)'].append(dict(
+            at=[e['lat'], e['lon']], h=e['altitude'], parent=par.get('name') or par.get('new') or par.get('pk'), parent_h=pa))
+        e['parent'] = None
+    elif e['altitude'] >= pa:
         e['notes'].append(f'As high as its parent to the centimetre ({e["altitude"]:.2f} m): put 1 cm lower to break the tie.')
         e['altitude'] = round(pa - 0.01, 2)
         ties += 1
@@ -900,9 +920,38 @@ ordered = sorted(new.values(), key=lambda e: -e['prominence'])
 meta = dict(sources=dict(lidar=JOINT, names='OpenStreetMap'))
 if any(t['source'] in AS_GIVEN or t.get('col_source') in AS_GIVEN for t in tops):
     meta['reference'] = dict(datums=[IT_DATUM])
+from name_fit import fit_summit  # noqa: E402
+ordered = [fit_summit(x) for x in ordered]
+
+# Languages the names come in that the database lacks (the user, 2026-12-09: "New languages should be added"),
+# in the reference, created on apply. OpenStreetMap's codes: ISO 639-1, else 639-3. Flagged by where they are spoken.
+LANGUAGES = {
+    'fur': ('Furlan', 'Friulian', 'it'), 'lld': ('Ladin', 'Ladin', 'it'), 'gsw': ('Schwiizertüütsch', 'Swiss German', 'ch'),
+    'mhn': ('Bersntolerisch', 'Mòcheno', 'it'), 'pfl': ('Pälzisch', 'Palatine German', 'de'),
+    'wae': ('Walser', 'Walser German', 'ch'), 'pms': ('Piemontèis', 'Piedmontese', 'it'), 'lmo': ('Lombard', 'Lombard', 'it'),
+    'lij': ('Ligure', 'Ligurian', 'it'), 'vec': ('Vèneto', 'Venetian', 'it'), 'frp': ('Arpetan', 'Franco-Provençal', 'fr'),
+    'oc': ('Occitan', 'Occitan', 'fr'), 'co': ('Corsu', 'Corsican', 'fr'), 'br': ('Brezhoneg', 'Breton', 'fr'),
+    'eu': ('Euskara', 'Basque', 'es'), 'ca': ('Català', 'Catalan', 'es'), 'bar': ('Boarisch', 'Bavarian', 'at'),
+    'als': ('Alemannisch', 'Alemannic', 'ch'), 'hsb': ('Hornjoserbšćina', 'Upper Sorbian', 'de'),
+    'dsb': ('Dolnoserbšćina', 'Lower Sorbian', 'de'), 'fy': ('Frysk', 'West Frisian', 'nl'), 'li': ('Limburgs', 'Limburgish', 'nl'),
+    'lb': ('Lëtzebuergesch', 'Luxembourgish', 'lu'), 'csb': ('Kaszëbsczi', 'Kashubian', 'pl'), 'szl': ('Ślōnski', 'Silesian', 'pl'),
+}
+from core.models import Language  # noqa: E402
+have = set(Language.objects.values_list('iso639_1', flat=True))
+used = {n['lang'] for x in ordered for n in x.get('names', [])} - have
+missing = sorted(c for c in used if c not in LANGUAGES)
+if missing:
+    print(f'  ! languages with no entry in LANGUAGES (their names are left out on apply): {missing}')
+langs = [dict(iso639_1=c, name=LANGUAGES[c][0], english_name=LANGUAGES[c][1], country_code=LANGUAGES[c][2], priority=100)
+         for c in sorted(used) if c in LANGUAGES]
+if langs:
+    meta.setdefault('reference', {})['languages'] = langs
+    print(f'  {len(langs)} languages the database lacks, in the reference: {[l["iso639_1"] for l in langs]}')
 json.dump(dict(meta, summits=ordered), open(os.path.join(D, 'changeset-summits.json'), 'w'), indent=1, ensure_ascii=False)
-json.dump(dict(meta, points=points, relinks=relinks), open(os.path.join(D, 'changeset-fixes.json'), 'w'),
-          indent=1, ensure_ascii=False)
+# Four files, applied in this order (2026-12-09): the points (the parents' new heights), the new summits (under
+# them), the relinks (to new summits among others, by position), the merges.
+json.dump(dict(meta, points=points), open(os.path.join(D, 'changeset-points.json'), 'w'), indent=1, ensure_ascii=False)
+json.dump(dict(meta, relinks=relinks), open(os.path.join(D, 'changeset-relinks.json'), 'w'), indent=1, ensure_ascii=False)
 json.dump(dict(meta, merges=merge_ops), open(os.path.join(D, 'changeset-merges.json'), 'w'), indent=1, ensure_ascii=False)
 json.dump(review, open(os.path.join(D, 'review.json'), 'w'), indent=1, ensure_ascii=False)
 print(f'{len(checked)} summits in {",".join(COUNTRIES)}; {len(points)} points re-measured; {len(relinks)} relinks; '

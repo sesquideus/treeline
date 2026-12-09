@@ -21,7 +21,9 @@ class Language(models.Model):
     class Meta:
         ordering = ['priority', 'english_name']
 
-    iso639_1 = models.SlugField(max_length=2, unique=True)
+    # The code OpenStreetMap's name:<code> keys use: ISO 639-1 where a language has one, else ISO 639-3
+    # (fur, lld, gsw), as BCP 47 does. The field keeps its name; 8 leaves room for a script or region subtag.
+    iso639_1 = models.SlugField(max_length=8, unique=True)
     iso639_3 = models.SlugField(max_length=3, unique=True, null=True, blank=True) # FixMe for now can be empty
     country_code = models.SlugField(max_length=2)
 
