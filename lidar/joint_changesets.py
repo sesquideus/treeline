@@ -385,7 +385,7 @@ def twin(t):
     return next((s for s in c if s.pk not in matched), None)
 
 
-def parent_ref(t, proven=True):
+def parent_ref(t, proven=True, child=None):
     """
     The run's parent of `t`: an existing summit, or a new one; None if there is none to give. Only a
     proven one (`parent_proven`: no data beyond can change it) by default; `proven=False` also the
@@ -400,12 +400,18 @@ def parent_ref(t, proven=True):
         return None
     k = tuple(t['parent'])
     pt = by_pos[k]
-    s = claimed[k][0] if len(claimed.get(k, [])) == 1 else db_near(k, SAME)
+    # A summit matched to another top of the run is that top's, not this one's, wherever it stands now (a misplaced
+    # one can stand on its own parent's top: it was given itself as its parent, 2026-12-09).
+    free = lambda x: x is not None and (PAIRS is None or x.pk not in matched)
+    s = claimed[k][0] if len(claimed.get(k, [])) == 1 else next((x for x in db_near.all(k, SAME) if free(x)), None)
+    if s is not None and child is not None and s.pk == child:
+        return parent_ref(pt, proven, child)        # the child itself (it claims that top too): the next one up
     if s:
         return dict(pk=s.pk, name=s.point.name)
     # the database's summit for that top where it stands off it: a named one near, or one of its height
     # (the same peak, misplaced; matched to no top of its own)
     s = twin(pt) or named_db(k, FAR_NAMED)
+    s = s if free(s) and (child is None or s.pk != child) else None
     if s is not None and egm(s.point) > t['h']:         # higher than the child, as a parent must be
         return dict(pk=s.pk, name=s.point.name)
     no_ground_ = no_ground(pt['top'])
@@ -413,7 +419,7 @@ def parent_ref(t, proven=True):
         return dict(new=ensure(pt, 'the parent of a summit there'))
     # No new summit beyond the lidar, nor where the database may hold it: the next one up the run's chain,
     # higher and more prominent still, rather than none (a summit lacks a parent only at the border).
-    up = parent_ref(pt, proven)
+    up = parent_ref(pt, proven, child)
     if up is not None:
         review['parent: the next one up (the run\'s own could not be placed)'].append(
             dict(at=t['top'], p=t['p'], skipped=pt['top'], parent=up.get('name') or up.get('new')))
@@ -597,11 +603,11 @@ for s, t in pairs:
         continue
     kc = s.key_col.point if s.key_col else None
     col_d = dist((kc.location.y, kc.location.x), t['col']) if kc else None
-    pr = parent_ref(t)
+    pr = parent_ref(t, child=s.pk)
     if pr is None and s.prominence_parent_id:
         pr = dict(pk=s.prominence_parent_id, name=s.prominence_parent.point.name)
     elif pr is None:            # no parent in the database, none proven: the one the data shows
-        pr = parent_ref(t, proven=False)
+        pr = parent_ref(t, proven=False, child=s.pk)
         if pr is not None:
             review['parent not proven (the walk crosses the edge of the data): given, as no parent is worse'].append(
                 dict(summit=label(s), parent=pr.get('name') or pr.get('new')))
@@ -710,7 +716,7 @@ for s, x in minors:
     if src(p) not in PROTECTED and src(p) not in NATIVE and p.altitude_review != 'R' and (
             x['top_m'] > 1 or abs(alt - p.altitude) >= 0.05):
         points.append(fix(p, lat, lon, alt, datum, dataset(pt['source'], lat, lon), x['top_h']))
-    pr = parent_ref(dict(parent=x['parent'], parent_proven=True, h=x['top_h'], top=x['top'], p=x['prom']))
+    pr = parent_ref(dict(parent=x['parent'], parent_proven=True, h=x['top_h'], top=x['top'], p=x['prom']), child=s.pk)
     if pr is None:
         review['override: minor top, its parent could not be placed (left as it is)'].append(dict(summit=label(s)))
         continue
@@ -977,6 +983,15 @@ json.dump(dict(meta, summits=ordered), open(os.path.join(D, 'changeset-summits.j
 # Four files, applied in this order (2026-12-09): the points (the parents' new heights), the new summits (under
 # them), the relinks (to new summits among others, by position), the merges.
 json.dump(dict(meta, points=points), open(os.path.join(D, 'changeset-points.json'), 'w'), indent=1, ensure_ascii=False)
+# Highest first: a summit hung under another is checked against that one's chain as it already stands changed,
+# so a swap (Lagginhorn over Weissmies) is no cycle on the way (2026-12-09).
+relinks.sort(key=lambda l: -H(('db', l['summit'])))
+for l in relinks:
+    if (l.get('parent') or {}).get('pk') == l['summit']:
+        # a path still names the summit as its own parent: its parent is left as it is (no worse than before), listed
+        review['relink naming the summit its own parent (parent left as it is)'].append(dict(summit=l['summit_name'] or l['summit']))
+        print(f"  ! {l['summit_name'] or l['summit']} (#{l['summit']}) given itself as its parent: parent left as it is")
+        l.pop('parent')
 json.dump(dict(meta, relinks=relinks), open(os.path.join(D, 'changeset-relinks.json'), 'w'), indent=1, ensure_ascii=False)
 json.dump(dict(meta, merges=merge_ops), open(os.path.join(D, 'changeset-merges.json'), 'w'), indent=1, ensure_ascii=False)
 json.dump(review, open(os.path.join(D, 'review.json'), 'w'), indent=1, ensure_ascii=False)
