@@ -159,8 +159,8 @@ def height(lat, lon, h, countries, source):
             return round(to_bpv.transform(lon, lat, h, errcheck=True)[2], 2), 'Bpv'
         if COUNTRY.get(source) == 'pl':
             return round(to_evrf.transform(lon, lat, h, errcheck=True)[2], 2), 'PL-EVRF2007'
-    except ProjError:               # outside the national grids (data reaching beyond the border)
-        return None, None
+    except ProjError:               # outside the national grids (data reaching beyond the border): as measured, EGM2008
+        pass
     return round(h, 2), 'EGM2008'
 
 

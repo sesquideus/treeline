@@ -155,7 +155,12 @@ class Command(BaseCommand):
                 self.stdout.write(f'  + country {c["code"]} {c["english_name"]}')
         for lang in ref.get('languages', []):
             if not Language.objects.filter(iso639_1=lang['iso639_1']).exists():
-                Language.objects.create(**lang)
+                # The same language under a code cut to two letters (the field held two until core 0007:
+                # Kashubian was 'cb'): it takes its real code.
+                if Language.objects.filter(english_name=lang['english_name']).update(iso639_1=lang['iso639_1']):
+                    self.stdout.write(f"  ~ language {lang['english_name']}: code {lang['iso639_1']}")
+                else:
+                    Language.objects.create(**lang)
                 self.stdout.write(f'  + language {lang["iso639_1"]} {lang["english_name"]}')
         for datum in ref.get('datums', []):
             # A height system the heights come in: {code, name, crs, kind, notes}. Where PROJ
@@ -568,6 +573,9 @@ class Command(BaseCommand):
             try:
                 if not self.batch:                   # a batch is checked whole, by consistent()
                     summit.full_clean()
+                elif Summit.objects.filter(key_col=col).exclude(pk=summit.pk).exists():
+                    # what full_clean would say: a key col is one summit's (two links naming it, or a new summit took it)
+                    raise ValidationError(f'its key col {col.point} is another summit\'s.')
             except ValidationError as e:
                 # Left as it was, for a person: the change would break an invariant here.
                 self.stdout.write(f'  ! {summit.point}: {"; ".join(e.messages)} Not relinked.')

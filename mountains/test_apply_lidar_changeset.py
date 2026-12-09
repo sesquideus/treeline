@@ -16,6 +16,7 @@ from mountains.map_zooms import refresh_map_zooms
 from mountains.models import Col, NamedPoint, PointName, Source, Summit
 from mountains.test_factories import make_col, make_country, make_point, make_summit
 from mountains.test_point_names import make_language
+from core.models import Language
 
 
 def changeset(parent, col_point):
@@ -1072,3 +1073,19 @@ class BatchTests(TestCase):
         self.assertEqual(self.lagg.prominence_parent, self.weiss)
         # Weissmies had Lagginhorn, now below it: the first up that chain above it is Dom
         self.assertEqual(self.weiss.prominence_parent, self.top)
+
+
+class LanguageCodeTests(TestCase):
+    """A language held under a code cut to two letters takes its real code, not a second row."""
+
+    @classmethod
+    def setUpTestData(cls):
+        get_user_model().objects.create_superuser('admin', 'admin@example.invalid', 'x')
+        cls.csb = make_language('cb', 100)
+        Language.objects.filter(pk=cls.csb.pk).update(english_name='Kashubian')
+
+    def test_the_code_is_corrected(self):
+        ApplyTests.run_it(self, dict(sources=dict(lidar='DMR 5.0', names='OpenStreetMap'), reference=dict(languages=[
+            dict(iso639_1='csb', name='Kaszëbsczi', english_name='Kashubian', priority=100)])))
+        self.assertEqual(Language.objects.get(english_name='Kashubian').iso639_1, 'csb')
+        self.assertEqual(Language.objects.filter(english_name='Kashubian').count(), 1)
