@@ -304,4 +304,6 @@ st = dict(run=RUN, countries=COUNTRIES, database=len(summits), run_tops=len(tops
           counts={k: len(v) for k, v in out.items()},
           not_in_db={f'{c} P{b}': n for (c, b), n in sorted(missing.items())})
 json.dump(dict(stats=st, **out), open(os.path.join(D, 'compare.json'), 'w'), indent=1, default=str)
+# the pairs, for joint_changesets.py (PAIRS=): each database summit's run top, one to one
+json.dump({str(pk): tops[i]['top'] for pk, i in best_of.items()}, open(os.path.join(D, 'pairs.json'), 'w'))
 print(json.dumps(st, indent=1, default=str))
