@@ -1007,3 +1007,68 @@ class CountriesTests(TestCase):
         self.assertEqual(sorted(c.code for c in self.p.countries.all()), ['pl'])
         self.assertEqual(sorted(c.code for c in self.q.countries.all()), ['pl', 'sk'])   # not what it had
         self.assertIn('left as they are', out.getvalue())
+
+
+class BatchTests(TestCase):
+    """
+    --batch: the relinks assigned all at once, then the whole forest made consistent. Two summits trading
+    places (Lagginhorn over Weissmies) go through, which link by link is a cycle on the way; a summit
+    whose parent ends up lower climbs its chain; a line parent no longer higher is let go of.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        get_user_model().objects.create_superuser('admin', 'admin@example.invalid', 'x')
+        cls.top = make_summit('Dom', 4545.0, 46.09, 7.86, key_col=make_col(None, 1000.0, 46.0, 7.8))
+        # Today: Weissmies under Lagginhorn; the run says the reverse (heights as re-measured).
+        cls.lagg = make_summit('Lagginhorn', 4010.0, 46.157, 8.003, key_col=make_col(None, 3500.0, 46.15, 8.0),
+                               prominence_parent=cls.top)
+        cls.weiss = make_summit('Weissmies', 4000.0, 46.128, 8.012, key_col=make_col(None, 3300.0, 46.14, 8.01),
+                                prominence_parent=cls.lagg)
+        cls.small = make_summit('Jegihorn', 3200.0, 46.16, 8.0, key_col=make_col(None, 3100.0, 46.159, 8.0),
+                                prominence_parent=cls.lagg)
+        NamedPoint.objects.filter(pk=cls.lagg.point.pk).update(altitude=3990.0)
+        NamedPoint.objects.filter(pk=cls.weiss.point.pk).update(altitude=4017.0)
+        Summit.objects.filter(pk=cls.weiss.pk).update(line_parent=cls.lagg, line_cutoff=100.0,
+                                                      line_source=Source.objects.get_or_create(name='GEDTM30')[0])
+
+    def relinks(self):
+        return dict(sources=dict(lidar='DMR 5.0', names='OpenStreetMap'), relinks=[
+            dict(summit=self.weiss.pk, summit_name='Weissmies', parent=dict(pk=self.top.pk, name='Dom'),
+                 key_col=dict(at=dict(lat=46.14, lon=8.01))),
+            dict(summit=self.lagg.pk, summit_name='Lagginhorn', parent=dict(pk=self.weiss.pk, name='Weissmies'),
+                 key_col=dict(at=dict(lat=46.15, lon=8.0)))])
+
+    def test_link_by_link_the_swap_is_refused(self):
+        self.assertIn('Not relinked', ApplyTests.run_it(self, self.relinks()))
+
+    def test_as_a_batch_it_goes_through_and_the_rest_follows(self):
+        out = ApplyTests.run_it(self, self.relinks(), '--batch')
+        self.assertNotIn('Not relinked', out)
+        for s in (self.lagg, self.weiss, self.small):
+            s.refresh_from_db()
+        self.assertEqual(self.weiss.prominence_parent, self.top)
+        self.assertEqual(self.lagg.prominence_parent, self.weiss)
+        # Jegihorn's parent stays Lagginhorn: still higher and more prominent than it
+        self.assertEqual(self.small.prominence_parent, self.lagg)
+        self.assertIsNone(self.weiss.line_parent, 'Lagginhorn is no longer higher than Weissmies')
+
+    def test_a_parent_fallen_below_climbs(self):
+        # Jegihorn re-measured above Lagginhorn (3990 m), P95: it climbs to Weissmies (4017 m, P717), the
+        # first one up its chain higher and more prominent
+        NamedPoint.objects.filter(pk=self.small.point.pk).update(altitude=3995.0)
+        NamedPoint.objects.filter(pk=self.small.key_col.point.pk).update(altitude=3900.0)
+        out = ApplyTests.run_it(self, self.relinks(), '--batch')
+        self.small.refresh_from_db()
+        self.assertEqual(self.small.prominence_parent, self.weiss)
+        self.assertIn('1 parents climbed', out)
+
+    def test_two_each_the_others_parent_fall_back_to_the_old_one(self):
+        # The run's parents contradict each other: Weissmies under Lagginhorn and Lagginhorn under Weissmies.
+        data = self.relinks()
+        data['relinks'][0]['parent'] = dict(pk=self.lagg.pk, name='Lagginhorn')
+        ApplyTests.run_it(self, data, '--batch')
+        self.weiss.refresh_from_db(), self.lagg.refresh_from_db()
+        self.assertEqual(self.lagg.prominence_parent, self.weiss)
+        # Weissmies had Lagginhorn, now below it: the first up that chain above it is Dom
+        self.assertEqual(self.weiss.prominence_parent, self.top)

@@ -58,11 +58,18 @@ class Command(BaseCommand):
         parser.add_argument('path')
         parser.add_argument('--dry-run', action='store_true', help='do everything, then roll back')
         parser.add_argument('--author', help='username the notes are written by (default: the first superuser)')
+        parser.add_argument('--batch', action='store_true',
+                            help="relinks as one batch: assigned all, then the whole forest made consistent "
+                                 "(each summit's parent the first one up its chain higher and more prominent than it)")
         parser.add_argument('--refresh-map', action='store_true',
                             help='rebuild the map zoom table at the end (about 25 s); otherwise run '
                                  '`manage.py refresh_map_zooms` once after the last changeset')
 
-    def handle(self, path, dry_run=False, author=None, refresh_map=False, **options):
+    def handle(self, path, dry_run=False, author=None, refresh_map=False, batch=False, **options):
+        self.batch = batch
+        # The parent each relinked summit had: where the run's parents contradict each other (two summits
+        # each the other's), consistent() falls back to the chain as it was.
+        self.old_parent = {}
         data = json.load(open(path))
         self.lidar = Source.objects.get_or_create(name=data['sources']['lidar'])[0]
         self.osm = Source.objects.get_or_create(name=data['sources']['names'])[0]
@@ -72,7 +79,7 @@ class Command(BaseCommand):
             raise CommandError('no superuser to write the notes as; pass --author')
         self.counts = dict(summits=0, names=0, col_names=0, renamed=0, splits=0, moved=0, relinked=0,
                            removed=0, summits_removed=0, merged=0, isolations=0, promoted=0,
-                           line_parents=0, countries=0, islands=0, skipped=0)
+                           line_parents=0, countries=0, islands=0, skipped=0, climbed=0)
         # A col this changeset names is no longer unnamed on a second run: that is not a change.
         self.ours = {c['point']: c['name'] for c in data.get('col_names', [])}
         try:
@@ -113,6 +120,8 @@ class Command(BaseCommand):
                     self.line_parent(lp)
                 for cc in data.get('countries', []):
                     self.set_countries(cc)
+                if self.batch:
+                    self.consistent()
                 if dry_run:
                     raise DryRun
         except DryRun:
@@ -131,7 +140,7 @@ class Command(BaseCommand):
             f'{c["summits"]} summits, {c["names"]} names, {c["col_names"]} col names, '
             f'{c["renamed"]} renamed, {c["splits"]} split, {c["moved"]} moved, {c["relinked"]} relinked, '
             f'{c["removed"]} cols removed, {c["summits_removed"]} summits removed, {c["merged"]} merged, {c["isolations"]} isolations, {c["promoted"]} promoted, '
-            f'{c["line_parents"]} line parents, {c["countries"]} countries, {c["islands"]} islands; '
+            f'{c["line_parents"]} line parents, {c["countries"]} countries, {c["islands"]} islands, {c["climbed"]} climbed; '
             f'{c["skipped"]} skipped'))
 
     def reference(self, ref):
@@ -525,6 +534,7 @@ class Command(BaseCommand):
                 if (summit.isolation_parent_id == (iso['parent'] and iso['parent'].pk) and summit.nearest_higher_point is not None
                         and summit.nearest_higher_point.distance(iso['nhp']) < 1e-7):
                     iso = None                       # it has it already
+            self.old_parent.setdefault(summit.pk, summit.prominence_parent_id)
             drop_line = 'line_parent' in link and link['line_parent'] is None and summit.line_parent_id is not None
             if col.pk and summit.key_col_id == col.pk and summit.prominence_parent_id == (parent and parent.pk) \
                     and not iso and not drop_line:
@@ -556,7 +566,8 @@ class Command(BaseCommand):
                 summit.nearest_higher_point, summit.isolation_parent = iso['nhp'], iso['parent']
                 summit.isolation_source = Source.objects.get_or_create(name=iso['source'])[0] if iso.get('source') else self.lidar
             try:
-                summit.full_clean()
+                if not self.batch:                   # a batch is checked whole, by consistent()
+                    summit.full_clean()
             except ValidationError as e:
                 # Left as it was, for a person: the change would break an invariant here.
                 self.stdout.write(f'  ! {summit.point}: {"; ".join(e.messages)} Not relinked.')
@@ -578,6 +589,64 @@ class Command(BaseCommand):
                 point = col.point
                 col.delete()
                 point.delete()
+
+    def consistent(self):
+        """
+        The whole prominence forest made consistent after a batch (--batch): a summit whose parent is no
+        longer higher and more prominent than it hangs on the first summit up that parent's chain that is
+        (the rule the changeset applies to what it sees; a parent strictly higher everywhere is also no
+        cycle). A line parent no longer higher is let go of: line parents are recomputed after an import.
+        Heights are NamedPoint.height, as every metric reads them. What has none up its chain is listed.
+        """
+        rows = {pk: [h, kc, parent, island, lp] for pk, h, kc, parent, island, lp in Summit.objects.values_list(
+            'pk', 'point__height', 'key_col__point__height', 'prominence_parent_id', 'island_high_point', 'line_parent_id')}
+
+        def prom(r):
+            if r[0] is None:
+                return None
+            return r[0] if r[3] else (r[0] - r[1] if r[1] is not None else None)
+
+        def above(q, h, p):
+            r = rows.get(q)
+            return r is not None and r[0] is not None and prom(r) is not None and r[0] > h and prom(r) > p
+
+        moved, stuck = {}, []
+        for _ in range(50):
+            changed = False
+            for pk, r in rows.items():
+                h, p, q = r[0], prom(r), r[2]
+                if q is None or h is None or p is None or above(q, h, p):
+                    continue
+                up, seen = q, {pk}
+                while up is not None and up not in seen and not above(up, h, p):
+                    seen.add(up)
+                    up = rows[up][2] if up in rows else None
+                if (up is None or up in seen) and self.old_parent.get(pk) is not None:
+                    # Its chain runs back to itself: the run's parents contradict each other here. The first
+                    # summit above it up the chain it had before (the tree as it was, which had no cycle).
+                    up, seen = self.old_parent[pk], {pk}
+                    while up is not None and up not in seen and not above(up, h, p):
+                        seen.add(up)
+                        up = self.old_parent[up] if up in self.old_parent else (rows[up][2] if up in rows else None)
+                if up is None or up in seen:
+                    stuck.append(pk)
+                    continue
+                r[2] = moved[pk] = up
+                changed = True
+            if not changed:
+                break
+        for pk, up in moved.items():
+            Summit.objects.filter(pk=pk).update(prominence_parent_id=up)
+        self.counts['climbed'] = len(moved)
+        stale = [pk for pk, r in rows.items() if r[4] is not None and r[0] is not None
+                 and (rows.get(r[4]) is None or rows[r[4]][0] is None or rows[r[4]][0] <= r[0])]
+        Summit.objects.filter(pk__in=stale).update(line_parent=None, line_cutoff=None, line_source=None)
+        names = dict(Summit.objects.filter(pk__in=list(moved) + stuck).values_list('pk', 'point__name'))
+        for pk, up in moved.items():
+            self.stdout.write(f'  ^ {names.get(pk) or "#" + str(pk)}: parent climbed to #{up}')
+        for pk in set(stuck):
+            self.stdout.write(f'  ! {names.get(pk) or "#" + str(pk)} (#{pk}): no summit up its chain higher and more prominent; left')
+        self.stdout.write(f'consistent: {len(moved)} parents climbed, {len(set(stuck))} left, {len(stale)} stale line parents let go of')
 
     def remove_col(self, at):
         """A col this tooling made that nothing needs any more: one it duplicated, say."""
