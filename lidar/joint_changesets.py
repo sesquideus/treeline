@@ -303,6 +303,7 @@ egm = lambda p: p.altitude_egm2008 if p.altitude_egm2008 is not None else p.alti
 
 review = collections.defaultdict(list)
 points, relinks, new = [], [], {}
+swaps = []      # relinks whose 1 m col another summit holds: decided once every relink is known
 link_colh = {}              # relinked summit pk -> its key col's EGM2008 height after the change
 
 
@@ -633,9 +634,10 @@ for s, t in pairs:
         review['key col or parent set by hand, or far from a list\'s'].append(what)
         continue
     taken = Col.objects.filter(point__location__dwithin=(Point(t['col'][1], t['col'][0], srid=4326), Dm(m=SAME)),
-                               key_for__isnull=False).exclude(key_for=s).select_related('key_for__point').first()
+                               key_for__isnull=False).exclude(key_for=s).select_related('point__source', 'key_for__point').first()
     if taken:
-        review['the 1 m key col is another summit\'s'].append(dict(what, other=label(taken.key_for)))
+        # held until every relink is known: free after all if that summit is relinked to another col (a swap)
+        swaps.append(dict(s=s, t=t, pr=pr, what=what, col=taken))
         continue
     named_col = bool(kc and kc.name and not kc.name.startswith('unnamed'))
     move_old = kc is not None and src(kc) not in PROTECTED and (col_d <= 100 or (col_d <= 300 and not named_col))
@@ -658,6 +660,30 @@ for s, t in pairs:
         k = next(k for k, e in new.items() if e['key'] == pr['new'])
         link['parent_at'] = dict(lat=k[0], lon=k[1])
     relinks.append(link)
+
+# The swaps (2026-12-09: Lagginhorn and Weissmies): a summit's 1 m key col is another's in the database, and that
+# other one is relinked to a col of its own. The apply lets go of every col of a batch before it hands them out,
+# so both go in together. A col still kept by its summit stays a review case.
+moved_off = {l['summit']: l['key_col'].get('point') for l in relinks}
+for w in swaps:
+    s, t, pr, col = w['s'], w['t'], w['pr'], w['col']
+    holder = col.key_for.pk
+    if holder not in moved_off or moved_off[holder] == col.point_id:
+        review['the 1 m key col is another summit\'s'].append(dict(w['what'], other=label(col.key_for)))
+        continue
+    if src(col.point) not in PROTECTED | NATIVE and col.point_id not in fixed_h:
+        points.append(fix(col.point, t['col'][0], t['col'][1], t['col_alt'], t['col_datum'], t['col_dataset'], t['col_h']))
+    link = dict(summit=s.pk, summit_name=s.point.name, key_col=dict(point=col.point_id, name=col.point.name))
+    link_colh[s.pk] = t['col_h']
+    if pr is None:
+        link['parent'] = None
+    elif 'pk' in pr:
+        link['parent'] = pr
+    else:
+        k = next(k for k, e in new.items() if e['key'] == pr['new'])
+        link['parent_at'] = dict(lat=k[0], lon=k[1])
+    relinks.append(link)
+    review['swap: the key col of a summit relinked elsewhere (applied)'].append(dict(w['what'], other=label(col.key_for)))
 
 # The minor tops (no_top.py): a database summit on a real top under the run's threshold keeps its place and takes
 # its measured key col and parent (Krepiec: its prominence had been its neighbour's).
