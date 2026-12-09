@@ -21,9 +21,9 @@ from mountains.views.cache import bump_data_version
 
 WATCHED_APPS = {'mountains', 'core'}
 
-#: Derived from the data and rebuilt from it (`mountains.map_zooms`): writing them is not an
-#: edit, and counting it as one would ask for the rebuild all over again.
-DERIVED_MODELS = {'summitmapzoom', 'mapzoomversion'}
+#: Derived from the data and rebuilt from it (`mountains.map_zooms`, `mountains.rankings`):
+#: writing them is not an edit, and counting it as one would ask for the rebuild all over again.
+DERIVED_MODELS = {'summitmapzoom', 'mapzoomversion', 'summitranking'}
 
 
 def is_watched(model) -> bool:

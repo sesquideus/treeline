@@ -2,6 +2,12 @@
 
 {% load static cairn tree countries %}
 
+{% block headextra %}
+    {{ block.super }}
+    <script src="https://cdn.jsdelivr.net/npm/htmx.org@2/dist/htmx.min.js"></script>
+    <script src="{% static 'js/names.js' %}" defer></script>
+{% endblock headextra %}
+
 {% block title %}
     &#x26F0; {{ mountain.point.display_name }}
     ({{ mountain.point.altitude }} m)
@@ -33,22 +39,9 @@
         </ul>
     {% endwith %}
 
-    {% with current=mountain.point.current_names historical=mountain.point.historical_names %}
-        <div class="section">
-        <h3>
-            Names
-        </h3>
-        <table class="lineage">
-            {% for name in current %}
-                <tr>
-                    <td>{{ name.name }}</td>
-                    <td>{% flaglet name.language.country_code %}</td>
-                </tr>
-            {% endfor %}
-        </table>
+    {% include 'mountains/summit/blocks/names.html' %}
 
-        </div>
-
+    {% with historical=mountain.point.historical_names %}
         {% if historical %}
             <div class="section">
             <h3>

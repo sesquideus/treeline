@@ -27,6 +27,7 @@ urlpatterns = [
 
     path('summit/<int:pk>/', views.MountainDetailView.as_view(), name='summit-detail'),
     path('summit/<int:pk>/geo.json/', views.SummitDetailGeoJSON.as_view(), name='summit-detail-geojson'),
+    path('summit/<int:pk>/names/', views.summit.SummitNamesView.as_view(), name='summit-names'),
     path('summit/<int:pk>/prominence-lineage.json',
          views.summit.ProminenceLineageJson.as_view(),
          name='prominence-lineage-json'),

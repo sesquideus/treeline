@@ -1,10 +1,13 @@
 import math
+from collections.abc import Callable, Sequence
+from copy import copy
 from abc import ABC
 from dataclasses import dataclass, replace
-from typing import Optional
+from typing import Any, Optional
 
 from django.contrib.gis.db.models.functions import Distance
-from django.db.models import ExpressionWrapper, F, FloatField, Prefetch, Value
+from django.db import connection
+from django.db.models import ExpressionWrapper, F, FloatField, Func, Prefetch, QuerySet, Value
 from django.db.models.functions import ATan, Cos, NullIf, Sin
 from django.shortcuts import get_object_or_404, redirect
 from django.views import View
@@ -12,9 +15,9 @@ from django.views.generic import ListView, DetailView, TemplateView, FormView
 from django.views.generic.edit import FormMixin
 
 from mountains.forms.summit import CompareForm
-from mountains.models import Summit, Col, NamedPoint
+from mountains.models import Summit, SummitRanking, Col, NamedPoint
 from mountains.models.summit.model import prominence_expression
-from mountains.views.cache import CachedPageMixin
+from mountains.views.cache import CachedPageMixin, cached_json
 from mountains.views.detail_map import collection, summit_features, summit_map_queryset
 from mountains.views.drainage import drainage_context
 from mountains.views.tree.tree import CachedJsonMixin
@@ -153,7 +156,7 @@ PARENT_LINKS = ('prominence_parent', 'isolation_parent', 'slope_parent', 'horizo
                 'horizon_parent_std', 'line_parent')
 
 
-def prime_lineages(summit):
+def prime_lineages(summit: Summit) -> Summit:
     """
     Fill in one summit's parent chains, so the lineage templates can walk them without a
     query per level.
@@ -161,37 +164,49 @@ def prime_lineages(summit):
     The four lineage tags recurse through `*_parent`, and the chains are long: prominence
     reaches fifteen links in the current data, slope nine. `select_related` cannot cover
     that — its joins are paid on every request whether the chain is that long or not, and
-    measured on this page fifteen levels cost about three seconds of SQL, four levels still
-    more than this. So: one query for every parent link in the table, walked in Python to
-    find the summits on this one's chains, then one query for those summits. Assigning a
-    related object is what primes Django's FK cache, so the templates never go back to the
+    measured on this page fifteen levels cost about three seconds of SQL. So: one recursive
+    query for the pks on this summit's chains — up the parent links from here, through the
+    indexes, never the whole table — then one query for those summits. Assigning a related
+    object is what primes Django's FK cache, so the templates never go back to the
     database — at any depth.
     """
-    links = {pk: parents for pk, *parents in
-             Summit.objects.values_list('pk', *[f'{attr}_id' for attr in PARENT_LINKS])}
-
-    needed, frontier = set(), {summit.pk}
-    while frontier:                     # `needed` also stops a cycle, should the data hold one
-        following = set()
-        for pk in frontier:
-            for parent in links.get(pk, ()):
-                if parent is not None and parent not in needed:
-                    needed.add(parent)
-                    following.add(parent)
-        frontier = following
+    columns = ', '.join(f's.{attr}_id' for attr in PARENT_LINKS)
+    with connection.cursor() as cursor:
+        # UNION, not UNION ALL: it drops what was reached before, which also stops a cycle,
+        # should the data hold one.
+        cursor.execute(f'''
+            WITH RECURSIVE chain(id) AS (
+                SELECT id FROM {Summit._meta.db_table} WHERE id = %s
+                UNION
+                SELECT parent FROM {Summit._meta.db_table} s JOIN chain ON s.id = chain.id,
+                       unnest(ARRAY[{columns}]) AS parent
+                WHERE parent IS NOT NULL
+            )
+            SELECT id FROM chain WHERE id <> %s''', [summit.pk, summit.pk])
+        needed = [pk for pk, in cursor.fetchall()]
 
     # `key_col__point`: the prominence lineage names the col of every level, and
     # compute_prominence() reads its altitude.
-    chain = {s.pk: s for s in Summit.objects.filter(pk__in=needed)
+    chain = {s.pk: s for s in Summit.objects.filter(pk__in=needed).order_by()
              .select_related('point', 'key_col__point')}
     for obj in (summit, *chain.values()):
-        for attr, parent_pk in zip(PARENT_LINKS, links.get(obj.pk, ())):
-            if (parent := chain.get(parent_pk)) is not None:
+        for attr in PARENT_LINKS:
+            if (parent := chain.get(getattr(obj, f'{attr}_id'))) is not None:
                 setattr(obj, attr, parent)
     return summit
 
 
-def lineage_status(summit, attr, ends_well, steps=100000):
+def highest_summit() -> int | None:
+    """
+    The pk of the highest summit, where the isolation and slope chains end. Every summit
+    sorted for one row is a tenth of a second, so it is kept with the data version.
+    """
+    return cached_json('summit:highest', lambda: Summit.objects.order_by('-point__altitude')
+                       .values_list('pk', flat=True).first())
+
+
+def lineage_status(summit: Summit, attr: str, ends_well: Callable[[Summit], bool],
+                   steps: int = 100000) -> dict[str, Any]:
     """
     Where a summit's chain of `attr` parents ends, walked through the links `prime_lineages`
     has loaded (no queries): {root, order, complete}. `ends_well(root)` says whether a chain
@@ -208,13 +223,13 @@ def lineage_status(summit, attr, ends_well, steps=100000):
     return {'root': node, 'order': order, 'complete': ends_well(node)}
 
 
-def with_root_named(status, highest):
+def with_root_named(status: dict[str, Any], highest: int | None) -> dict[str, Any]:
     # Ending at the highest summit is what complete means for most hierarchies: naming it
     # says nothing. A root anywhere else (a horizon's proved grandparent) is worth naming.
     return status | {'name_root': status['root'].pk != highest, 'ordered': status.get('ordered', True)}
 
 
-def lineage_statuses(summit):
+def lineage_statuses(summit: Summit) -> dict[str, dict[str, Any]]:
     """
     For each hierarchy, whether this summit's lineage is complete and its order in it.
     - prominence: up to an island high point, whose key col is the sea (Everest for
@@ -224,7 +239,7 @@ def lineage_statuses(summit):
     Isolation's parent is an attribution of ground, not a well-defined tree, so it gets no
     order; the others do, when complete.
     """
-    highest = Summit.objects.order_by('-point__altitude').values_list('pk', flat=True).first()
+    highest = highest_summit()
     statuses = {
         'prominence': lineage_status(summit, 'prominence_parent', lambda r: r.island_high_point),
         'isolation': lineage_status(summit, 'isolation_parent', lambda r: r.pk == highest) | {'ordered': False},
@@ -239,7 +254,15 @@ def lineage_statuses(summit):
 RANKED_MORE = 25
 
 
-def parent_first(ranked, parent_pk):
+def by_live(rows: list[Summit], metric: str) -> list[Summit]:
+    """
+    Rows in the stored order, re-sorted by `metric` as measured now — the same order unless an
+    altitude has changed since the ranking was built. Descending, nulls last, as the query does.
+    """
+    return sorted(rows, key=lambda row: (getattr(row, metric) is None, -(getattr(row, metric) or 0)))
+
+
+def parent_first(ranked: Sequence[Summit] | QuerySet[Summit], parent_pk: int | None) -> list[Summit]:
     """
     The head of a ranking for a table that shows the parent and folds the rest away: the
     parent first, flagged `is_parent`, then the next RANKED_MORE in order. The parent is
@@ -255,12 +278,45 @@ def parent_first(ranked, parent_pk):
     return parents + [row for row in rows if not row.is_parent][:RANKED_MORE]
 
 
+#: How many of a summit's names its page shows: the choices of the names section, and the
+#: default. A choice is passed as `?show=`, and remembered by the browser (static/js/names.js).
+NAMES_SHOWN: dict[str, int | None] = {'none': 0, '5': 5, 'all': None}
+NAMES_DEFAULT = '5'
+
+
+def names_context(summit: Summit, show: str | None) -> dict[str, Any]:
+    """ What mountains/summit/blocks/names.html shows of `summit`'s current names. """
+    show = show if show in NAMES_SHOWN else NAMES_DEFAULT
+    names = summit.point.current_names()
+    limit = NAMES_SHOWN[show]
+    shown = names if limit is None else names[:limit]
+    return {'names_show': show, 'names_choices': list(NAMES_SHOWN), 'names_total': len(names),
+            'names': shown, 'names_hidden': len(names) - len(shown)}
+
+
+class SummitNamesView(DetailView):
+    """
+    The names section alone, with `?show=` names of them: what its buttons swap in (htmx), so
+    that a summit with dozens of names lists five unless asked for more.
+    """
+    model = Summit
+    context_object_name = 'mountain'
+    template_name = 'mountains/summit/blocks/names.html'
+
+    def get_queryset(self) -> QuerySet[Summit]:
+        return Summit.objects.select_related('point').prefetch_related('point__names__language')
+
+    def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
+        return super().get_context_data(**kwargs) | names_context(self.object,
+                                                                 self.request.GET.get('show'))
+
+
 class MountainDetailView(DetailView):
     model = Summit
     context_object_name = 'mountain'
     template_name = 'mountains/summit/detail.html'
 
-    def get_queryset(self):
+    def get_queryset(self) -> QuerySet[Summit]:
         return (Summit.objects
                 .with_prominence().with_isolation().with_slope_parent()
                 # The names table reads point.names and each name's language.
@@ -276,7 +332,7 @@ class MountainDetailView(DetailView):
                 )
                 .select_related('point__altitude_datum'))
 
-    def ranked_against_this(self):
+    def ranked_against_this(self) -> QuerySet[Summit]:
         """
         Every other summit, with the four numbers the "slope to" and "horizon to" tables
         quote — measured from this one. The same expressions as `with_slope_parent()` and
@@ -291,7 +347,7 @@ class MountainDetailView(DetailView):
         # division by zero that takes the whole page down.
         apart = NullIf(distance, Value(0.0))
 
-        def angle(refraction):
+        def angle(refraction: float) -> Func:
             r = 6371000.0 / (1 - refraction)
             beta = apart / Value(r)
             return ATan(
@@ -311,24 +367,31 @@ class MountainDetailView(DetailView):
                 )
                 .annotate(slope=F('dh') / NullIf(F('distance'), Value(0.0))))
 
-    def get_context_data(self, object_list=None, **kwargs):
+    def get_context_data(self, object_list: Any = None, **kwargs: Any) -> dict[str, Any]:
         context = super().get_context_data(object_list=object_list, **kwargs)
         prime_lineages(self.object)
         ranked = self.ranked_against_this()
         # Descending, nulls last: Postgres sorts NULLs first on a descending order, and a
         # summit whose metric could not be computed would head the table.
-        return context | {
+        by_slope = ranked.order_by(F('slope').desc(nulls_last=True))
+        by_horizon = ranked.order_by(F('hhp_angle').desc(nulls_last=True))
+        stored = SummitRanking.objects.filter(summit=self.object).first()
+        if stored is not None:
+            # Which summits, as last ranked (`mountains.rankings`); measured as they stand.
+            # One query for both; a copy for each table, which `parent_first` flags apart.
+            rows = ranked.in_bulk(set(stored.slope) | set(stored.horizon))
+            by_slope = by_live([copy(rows[pk]) for pk in stored.slope if pk in rows], 'slope')
+            by_horizon = by_live([copy(rows[pk]) for pk in stored.horizon if pk in rows], 'hhp_angle')
+        return context | names_context(self.object, NAMES_DEFAULT) | {
             'lineages': lineage_statuses(self.object),
-            'by_slope': parent_first(ranked.order_by(F('slope').desc(nulls_last=True)),
-                                     self.object.slope_parent_id),
-            'by_horizon': parent_first(ranked.order_by(F('hhp_angle').desc(nulls_last=True)),
-                                       self.object.horizon_parent_id),
+            'by_slope': parent_first(by_slope, self.object.slope_parent_id),
+            'by_horizon': parent_first(by_horizon, self.object.horizon_parent_id),
             # In the page rather than fetched after it, as on the col and river pages: the
             # map then opens with the page, already framed.
             'map_data': self.map_data(),
         }
 
-    def map_data(self):
+    def map_data(self) -> dict[str, Any]:
         summit = summit_map_queryset().get(pk=self.object.pk)
         runs = drainage_context(summit.key_col)['runs'] if summit.key_col else ()
         return collection(summit_features(summit, runs))

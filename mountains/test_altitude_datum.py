@@ -32,10 +32,12 @@ def grids_present():
 
 class GridsMixin:
     @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
+    def setUpClass(cls) -> None:
+        # Before the TestCase's own: skipping after it would leave its class transaction open,
+        # and every database test after this one fails with "connection already closed".
         if not grids_present():
             raise cls.skipTest(cls, 'PROJ geoid grids missing: see CLAUDE.md, "Vertical datums"')
+        super().setUpClass()
 
 
 class ConversionTests(GridsMixin, SimpleTestCase):
@@ -83,12 +85,12 @@ class TaiwanTests(SimpleTestCase):
     """ TWVD 2001 through TWGEOID18h, installed by `install_isg_grid` (CLAUDE.md). """
 
     @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
+    def setUpClass(cls) -> None:
         from pathlib import Path
         from pyproj.datadir import get_user_data_dir
         if not (Path(get_user_data_dir()) / 'tw_isg_twgeoid18h.gtx').exists():
             raise cls.skipTest(cls, 'TWGEOID18h missing: see CLAUDE.md, "Vertical datums"')
+        super().setUpClass()
 
     def test_yushan_rises_by_most_of_a_metre(self):
         self.assertAlmostEqual(to_egm2008(120.9573, 23.4699, 3947.46, TWVD2001) - 3947.46, 0.727, places=2)
