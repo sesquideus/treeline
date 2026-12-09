@@ -20,5 +20,5 @@ class SummitRanking(models.Model):
     slope = ArrayField(models.BigIntegerField())
     horizon = ArrayField(models.BigIntegerField())
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f'ranking of summit #{self.summit_id}'

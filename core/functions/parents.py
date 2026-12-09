@@ -24,10 +24,13 @@ a known bound on the error, every candidate that the error could make the winner
 those few are decided by the exact geodesic (Karney's, through pyproj, all at once), as before.
 """
 import math
+from collections.abc import Iterable
 
 import numpy as np
 from numba import njit
 from pyproj import Geod
+
+from core.functions.progress import Progress
 
 EARTH = 6371008.8             # m, mean radius: the sphere distances are estimated on
 # The geodesic on WGS84 and the great circle on EARTH differ by under 0.6 % at any distance;
@@ -76,7 +79,8 @@ def _ang(X, i, j):
     return 2 * math.asin(min(1.0, math.sqrt(dx * dx + dy * dy + dz * dz) / 2))
 
 
-def _build(X, h, seed=0):
+def _build(X: np.ndarray, h: np.ndarray,
+           seed: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """ The implicit tree: (order, split, ring, h_in, h_out), all indexed by a range's first position. """
     n = len(X)
     rng = np.random.default_rng(seed)
@@ -275,7 +279,7 @@ def _parents(summits, keys, score, kind, r, positive, progress=None):
 
 
 @njit(cache=True)
-def _most(kind, r, hs, hq, near, far):
+def _most(kind: int, r: float, hs: float, hq: float, near: float, far: float) -> float:
     """ The most a target no higher than hq can score at a distance in [near, far] (far: inf for unknown). """
     if hq >= hs:
         return _score(kind, r, hs, hq, near)
@@ -290,7 +294,7 @@ def _most(kind, r, hs, hq, near, far):
 
 
 @njit(cache=True)
-def _keep(lows, k, low):
+def _keep(lows: np.ndarray, k: int, low: float) -> float:
     """ Record a candidate's lower bound among the k best; returns the floor: the k-th best of them. """
     at = 0
     for t in range(1, k):
@@ -306,7 +310,9 @@ def _keep(lows, k, low):
 
 
 @njit(cache=True)
-def _top_candidates(X, h, order, split, ring, h_in, h_out, i, kind, r, buf, lows):
+def _top_candidates(X: np.ndarray, h: np.ndarray, order: np.ndarray, split: np.ndarray, ring: np.ndarray,
+                    h_in: np.ndarray, h_out: np.ndarray, i: int, kind: int, r: float, buf: np.ndarray,
+                    lows: np.ndarray) -> tuple[int, float]:
     """ As `_candidates`, for the best len(lows) of every other summit: (count, floor), -1 if buf is too small. """
     k = len(lows)
     lows[:] = -np.inf
@@ -365,7 +371,9 @@ def _top_candidates(X, h, order, split, ring, h_in, h_out, i, kind, r, buf, lows
 
 
 @njit(cache=True)
-def _top_search(X, h, order, split, ring, h_in, h_out, queries, kind, r, k, cap):
+def _top_search(X: np.ndarray, h: np.ndarray, order: np.ndarray, split: np.ndarray, ring: np.ndarray,
+                h_in: np.ndarray, h_out: np.ndarray, queries: np.ndarray, kind: int, r: float, k: int,
+                cap: int) -> tuple[np.ndarray, np.ndarray]:
     """ As `_search`, for the best k: every candidate still able to be among them, CSR. """
     starts = np.empty(len(queries) + 1, np.int64)
     out = np.empty(max(16, 4 * k * len(queries)), np.int64)
@@ -392,17 +400,26 @@ def _top_search(X, h, order, split, ring, h_in, h_out, queries, kind, r, k, cap)
     return starts, out[:m]
 
 
-def slope_rankings(summits, k, keys=None, progress=None):
+#: A summit for the rankings: (key, latitude, longitude, altitude or None).
+type Located[K] = tuple[K, float, float, float | None]
+#: Each summit's best: [(other key, score)], best first.
+type Ranked[K] = dict[K, list[tuple[K, float]]]
+
+
+def slope_rankings[K](summits: Iterable[Located[K]], k: int, keys: Iterable[K] | None = None,
+                      progress: Progress | None = None) -> Ranked[K]:
     """{key: [(other key, slope)]}: the best k slopes from each summit of `keys` (default: all), best first."""
     return _rankings(summits, k, keys, SLOPE, 0.0, progress)
 
 
-def horizon_rankings(summits, k, keys=None, refraction=0.0, progress=None):
+def horizon_rankings[K](summits: Iterable[Located[K]], k: int, keys: Iterable[K] | None = None,
+                        refraction: float = 0.0, progress: Progress | None = None) -> Ranked[K]:
     """{key: [(other key, angle)]}: the k summits seen highest from each, best first."""
     return _rankings(summits, k, keys, ANGLE, angle(refraction).radius, progress)
 
 
-def _rankings(summits, k, keys, kind, r, progress=None, chunk=20000):
+def _rankings[K](summits: Iterable[Located[K]], k: int, keys: Iterable[K] | None, kind: int, r: float,
+                 progress: Progress | None = None, chunk: int = 5000) -> Ranked[K]:
     """
     `summits`: [(key, lat, lon, altitude)], altitude None left out, as a summit standing on
     another's spot is for it: neither has a score from there. In chunks of queries, so that the
@@ -419,7 +436,7 @@ def _rankings(summits, k, keys, kind, r, progress=None, chunk=20000):
     wanted = None if keys is None else set(keys)
     queries = np.array([n for n, it in enumerate(items) if wanted is None or it[0] in wanted], np.int64)
     tree = _build(X, h)
-    out = {}
+    out: Ranked[K] = {}
     for at in range(0, len(queries), chunk):
         part = queries[at:at + chunk]
         starts, cands = _top_search(X, h, *tree, part, kind, r, k, 256)

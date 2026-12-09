@@ -824,6 +824,38 @@ label.fold input:checked + span::after {
     content: '▾ fold';
 }
 
+/* The names section's choice of how many to show (mountains/summit/blocks/names.html): on the
+   heading's line, as the fold switches are, and coloured like them; the one in force is bold. */
+span.names-show {
+    flex: none;
+    font-size: 85%;
+}
+
+span.names-show button {
+    border: none;
+    background: none;
+    padding: 0 0.3em;
+    font: inherit;
+    color: steelblue;
+    cursor: pointer;
+}
+
+span.names-show button:hover {
+    color: orangered;
+}
+
+span.names-show button[aria-pressed="true"] {
+    font-weight: bold;
+    color: inherit;
+    cursor: default;
+}
+
+div.names span.count,
+div.names p.muted {
+    color: gray;
+    font-weight: normal;
+}
+
 /* A col's drainage: one column per side, each running down from the most minor river its
    water reaches to where the two waters meet (mountains/col/blocks/drainage.html). */
 /* Two columns, one per side, bottom-aligned so both chains run into the junction row

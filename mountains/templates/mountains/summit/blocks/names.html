@@ -1,0 +1,32 @@
+{% load countries %}
+{% comment %}
+    A summit's current names: none, the first five (the default) or all of them, as `?show=`
+    asks. The buttons swap this block for itself with another choice (htmx, SummitNamesView),
+    and static/js/names.js remembers the choice and asks for it again on the next page.
+{% endcomment %}
+<div class="section names" id="names" data-url="{% url 'summit-names' mountain.pk %}" data-show="{{ names_show }}">
+    <div class="fold-head">
+        <h3>Names <span class="count">({{ names_total }})</span></h3>
+        <span class="names-show" role="group" aria-label="Names shown">
+            {% for choice in names_choices %}
+                <button type="button" data-show="{{ choice }}"
+                        hx-get="{% url 'summit-names' mountain.pk %}?show={{ choice }}"
+                        hx-target="#names" hx-swap="outerHTML"
+                        aria-pressed="{% if choice == names_show %}true{% else %}false{% endif %}">{{ choice }}</button>
+            {% endfor %}
+        </span>
+    </div>
+    {% if names %}
+        <table class="lineage">
+            {% for name in names %}
+                <tr>
+                    <td>{{ name.name }}</td>
+                    <td>{% flaglet name.language.country_code %}</td>
+                </tr>
+            {% endfor %}
+        </table>
+    {% endif %}
+    {% if names_hidden %}
+        <p class="muted">{{ names_hidden }} more</p>
+    {% endif %}
+</div>
