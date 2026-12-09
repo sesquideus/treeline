@@ -24,6 +24,7 @@ uv run python manage.py test mountains             # one app
 uv run python manage.py test mountains.tests.Foo   # one test case/method
 ./db_import.sh                       # dump on amos (via ssh), then DROP + recreate `treeline` here from it
 uv run python manage.py refresh_map_zooms   # the map's zoom table: after imports, edits, and migrate (see below)
+uv run python manage.py refresh_rankings    # summit pages' slope/horizon tables: likewise (~2.5 min)
 ```
 
 Running the tests builds a throwaway `test_treeline` database, which needs two one-time
@@ -170,6 +171,12 @@ explicitly: `refresh_map_zooms` after an import or a batch of them, after edits,
 never rebuilds: a rebuild is global, ~25 s at 240 000 summits and minutes at millions, so the map
 shows the table as last built until the command runs. The data version (`mountains/views/cache.py`)
 moves once per committed transaction, never at each write inside one.
+
+The summit page's "slope to" and "horizon to" tables work the same way: which 26 summits each
+lists is stored in `SummitRanking` (pk arrays), rebuilt whole by `refresh_rankings`
+(`mountains/rankings.py`, the top-k search in `core/functions/parents.py`), never by a request.
+The page measures only the summits named there; a summit with no row yet is ranked live, over
+every summit (~1.5 s).
 
 ## Key patterns to follow
 

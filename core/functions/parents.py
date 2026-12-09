@@ -260,3 +260,183 @@ def _parents(summits, keys, score, kind, r, positive, progress=None):
     if progress:
         progress(total, total)
     return out
+
+
+# ---------------------------------------------------------------- the best k, lower summits too
+#
+# What the summit page's "slope to" and "horizon to" tables list: the k best summits by each
+# score from a summit, whatever their height — below it, a slope is negative and an angle under
+# the horizon. The same tree and the same two stages, with two differences. The floor is the k-th
+# best lower bound kept rather than the best, so a candidate is dropped only when k others beat it.
+# And a lower target breaks the rule the parent search prunes by, that a score falls with distance:
+# a lower summit's slope rises towards zero with it, and its angle rises up to the dip of the
+# horizon (where the line of sight grazes the Earth) before it falls. So a bound takes the most the
+# score reaches over the distances possible rather than its value at the nearest.
+
+
+@njit(cache=True)
+def _most(kind, r, hs, hq, near, far):
+    """ The most a target no higher than hq can score at a distance in [near, far] (far: inf for unknown). """
+    if hq >= hs:
+        return _score(kind, r, hs, hq, near)
+    if kind == SLOPE:
+        return 0.0 if far == np.inf else _score(kind, r, hs, hq, far)
+    peak = math.acos((r + hq) / (r + hs)) * r          # where the angle to a lower target is highest
+    if near >= peak:
+        return _score(kind, r, hs, hq, near)
+    if far <= peak:
+        return _score(kind, r, hs, hq, far)
+    return _score(kind, r, hs, hq, peak)
+
+
+@njit(cache=True)
+def _keep(lows, k, low):
+    """ Record a candidate's lower bound among the k best; returns the floor: the k-th best of them. """
+    at = 0
+    for t in range(1, k):
+        if lows[t] < lows[at]:
+            at = t
+    if low > lows[at]:
+        lows[at] = low
+        at = 0
+        for t in range(1, k):
+            if lows[t] < lows[at]:
+                at = t
+    return lows[at]
+
+
+@njit(cache=True)
+def _top_candidates(X, h, order, split, ring, h_in, h_out, i, kind, r, buf, lows):
+    """ As `_candidates`, for the best len(lows) of every other summit: (count, floor), -1 if buf is too small. """
+    k = len(lows)
+    lows[:] = -np.inf
+    stack = np.empty((128, 2), np.int64)
+    stack[0, 0], stack[0, 1] = 0, len(X)
+    sp, n, floor = 1, 0, -np.inf
+    hs = h[i]
+    while sp:
+        sp -= 1
+        lo, hi = stack[sp, 0], stack[sp, 1]
+        leaf = hi - lo <= LEAF
+        for t in range(lo, hi if leaf else lo + 1):
+            j = order[t]
+            a = _ang(X, i, j)
+            if j == i or a == 0.0:                  # no score from where it stands (the page's null)
+                continue
+            d = EARTH * a
+            up = _most(kind, r, hs, h[j], d * (1 - SLACK), d * (1 + SLACK))
+            if up < floor:
+                continue
+            if n == len(buf):
+                return -1, floor
+            low = min(_score(kind, r, hs, h[j], d * (1 - SLACK)), _score(kind, r, hs, h[j], d * (1 + SLACK)))
+            buf[n, 0] = up
+            buf[n, 1] = j
+            n += 1
+            floor = _keep(lows, k, low)
+        if leaf:
+            continue
+        v = order[lo]
+        a = _ang(X, i, v)
+        mid = split[lo]
+        least_in = max(ring[lo, 0] - a, a - ring[lo, 1], 0.0) * B_LOW
+        least_out = max(ring[lo, 2] - a, a - ring[lo, 3], 0.0) * B_LOW
+        go_in = mid > lo + 1 and _most(kind, r, hs, h_in[lo], least_in, np.inf) >= floor
+        go_out = hi > mid and _most(kind, r, hs, h_out[lo], least_out, np.inf) >= floor
+        if sp + 2 > len(stack):
+            bigger = np.empty((2 * len(stack), 2), np.int64)
+            bigger[:sp] = stack[:sp]
+            stack = bigger
+        if go_in and go_out:
+            if least_in < least_out:
+                stack[sp, 0], stack[sp, 1] = mid, hi
+                stack[sp + 1, 0], stack[sp + 1, 1] = lo + 1, mid
+            else:
+                stack[sp, 0], stack[sp, 1] = lo + 1, mid
+                stack[sp + 1, 0], stack[sp + 1, 1] = mid, hi
+            sp += 2
+        elif go_in:
+            stack[sp, 0], stack[sp, 1] = lo + 1, mid
+            sp += 1
+        elif go_out:
+            stack[sp, 0], stack[sp, 1] = mid, hi
+            sp += 1
+    return n, floor
+
+
+@njit(cache=True)
+def _top_search(X, h, order, split, ring, h_in, h_out, queries, kind, r, k, cap):
+    """ As `_search`, for the best k: every candidate still able to be among them, CSR. """
+    starts = np.empty(len(queries) + 1, np.int64)
+    out = np.empty(max(16, 4 * k * len(queries)), np.int64)
+    m = 0
+    buf = np.empty((cap, 2))
+    lows = np.empty(k)
+    for q in range(len(queries)):
+        starts[q] = m
+        while True:
+            n, floor = _top_candidates(X, h, order, split, ring, h_in, h_out, queries[q], kind, r, buf, lows)
+            if n >= 0:
+                break
+            buf = np.empty((2 * len(buf), 2))
+        for c in range(n):
+            if buf[c, 0] < floor:
+                continue
+            if m == len(out):
+                bigger = np.empty(2 * len(out), np.int64)
+                bigger[:m] = out[:m]
+                out = bigger
+            out[m] = np.int64(buf[c, 1])
+            m += 1
+    starts[len(queries)] = m
+    return starts, out[:m]
+
+
+def slope_rankings(summits, k, keys=None, progress=None):
+    """{key: [(other key, slope)]}: the best k slopes from each summit of `keys` (default: all), best first."""
+    return _rankings(summits, k, keys, SLOPE, 0.0, progress)
+
+
+def horizon_rankings(summits, k, keys=None, refraction=0.0, progress=None):
+    """{key: [(other key, angle)]}: the k summits seen highest from each, best first."""
+    return _rankings(summits, k, keys, ANGLE, angle(refraction).radius, progress)
+
+
+def _rankings(summits, k, keys, kind, r, progress=None, chunk=20000):
+    """
+    `summits`: [(key, lat, lon, altitude)], altitude None left out, as a summit standing on
+    another's spot is for it: neither has a score from there. In chunks of queries, so that the
+    candidates' exact geodesics are never all held at once.
+    """
+    items = [(key, lat, lon, h) for key, lat, lon, h in summits if h is not None]
+    if not items:
+        return {}
+    lat = np.radians(np.array([it[1] for it in items], float))
+    lon = np.radians(np.array([it[2] for it in items], float))
+    X = np.stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)], axis=1)
+    h = np.array([it[3] for it in items], float)
+    deg = np.array([(it[1], it[2]) for it in items], float)
+    wanted = None if keys is None else set(keys)
+    queries = np.array([n for n, it in enumerate(items) if wanted is None or it[0] in wanted], np.int64)
+    tree = _build(X, h)
+    out = {}
+    for at in range(0, len(queries), chunk):
+        part = queries[at:at + chunk]
+        starts, cands = _top_search(X, h, *tree, part, kind, r, k, 256)
+        owner = np.repeat(part, np.diff(starts))
+        _, _, d = GEOD.inv(deg[owner, 1], deg[owner, 0], deg[cands, 1], deg[cands, 0])
+        hs, hq = h[owner], h[cands]
+        with np.errstate(divide='ignore', invalid='ignore'):
+            if kind == SLOPE:
+                s = (hq - hs) / d
+            else:
+                beta = np.minimum(d / r, math.pi - 1e-12)
+                s = np.arctan(((r + hq) * np.cos(beta) - (r + hs)) / ((r + hq) * np.sin(beta)))
+        s = np.where(d > 0, s, -np.inf)
+        for q, i in enumerate(part):
+            a, b = starts[q], starts[q + 1]
+            best = a + np.argsort(-s[a:b], kind='stable')[:k]
+            out[items[i][0]] = [(items[cands[c]][0], float(s[c])) for c in best if s[c] > -np.inf]
+        if progress:
+            progress(min(at + chunk, len(queries)), len(queries))
+    return out
