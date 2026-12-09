@@ -2,25 +2,26 @@
 Rebuild what the summit pages list under "slope to" and "horizon to" (`mountains.rankings`):
 the only way it is rebuilt. Run it after an import or a batch of them, after edits, and after
 `migrate` on a deploy; until then the pages list the summits as last ranked.
+
+A progress bar for each ranking and one for storing (tqdm, on stderr).
 """
 import time
+from typing import Any
 
 from django.core.management.base import BaseCommand
 
+from mountains.management.progress import Bars
 from mountains.rankings import refresh_rankings
+
+STAGES = {'slope': ('ranking by slope', 'summit'), 'horizon': ('ranking by horizon', 'summit'),
+          'store': ('storing', 'summit')}
 
 
 class Command(BaseCommand):
     help = "Rebuild the summits each summit page ranks by slope and by horizon angle."
 
-    def handle(self, **options):
+    def handle(self, **options: Any) -> None:
         start = time.time()
-        last = {}
-
-        def progress(stage, done, total):
-            if done == total or done - last.get(stage, 0) >= 50000:
-                last[stage] = done
-                self.stdout.write(f'{stage}: {done}/{total} ({time.time() - start:.0f} s)')
-
-        n = refresh_rankings(progress)
+        with Bars(STAGES) as bars:
+            n = refresh_rankings(bars)
         self.stdout.write(self.style.SUCCESS(f'{n} summits in {time.time() - start:.1f} s'))

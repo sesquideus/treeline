@@ -32,7 +32,7 @@ def grids_present():
 
 class GridsMixin:
     @classmethod
-    def setUpClass(cls):
+    def setUpClass(cls) -> None:
         # Before the TestCase's own: skipping after it would leave its class transaction open,
         # and every database test after this one fails with "connection already closed".
         if not grids_present():
@@ -85,7 +85,7 @@ class TaiwanTests(SimpleTestCase):
     """ TWVD 2001 through TWGEOID18h, installed by `install_isg_grid` (CLAUDE.md). """
 
     @classmethod
-    def setUpClass(cls):
+    def setUpClass(cls) -> None:
         from pathlib import Path
         from pyproj.datadir import get_user_data_dir
         if not (Path(get_user_data_dir()) / 'tw_isg_twgeoid18h.gtx').exists():

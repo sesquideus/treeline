@@ -4,6 +4,7 @@ of the exhaustive search the admin actions used to run (every summit against eve
 """
 import math
 import random
+from collections.abc import Callable
 
 from django.test import SimpleTestCase
 from geographiclib.geodesic import Geodesic
@@ -12,8 +13,12 @@ from core.functions.parents import (angle, horizon_parents, horizon_rankings, sl
                                     slope_rankings)
 
 
-def brute(summits, score, positive):
-    out = {}
+type Summits = list[tuple[int, float, float, float]]
+
+
+def brute(summits: Summits, score: Callable[[float, float, float], float],
+          positive: bool) -> dict[int, int | None]:
+    out: dict[int, int | None] = {}
     for k, lat, lon, h in summits:
         best, best_score = None, -math.inf
         for q, qlat, qlon, qh in summits:
@@ -29,7 +34,8 @@ def brute(summits, score, positive):
     return out
 
 
-def scatter(seed, n, lat=(-90, 90), lon=(-180, 180), cluster=None):
+def scatter(seed: int, n: int, lat: tuple[float, float] = (-90, 90), lon: tuple[float, float] = (-180, 180),
+            cluster: tuple[float, float, float] | None = None) -> Summits:
     rnd = random.Random(seed)
     out = []
     for k in range(n):
@@ -46,29 +52,29 @@ def scatter(seed, n, lat=(-90, 90), lon=(-180, 180), cluster=None):
 
 
 class ExactTests(SimpleTestCase):
-    def check(self, summits):
+    def check(self, summits: Summits) -> None:
         mine = {k: p for k, (p, _) in slope_parents(summits).items()}
         self.assertEqual(mine, brute(summits, slope, positive=False), 'slope parents')
         for k in (0.0, 0.14):
             mine = {key: p for key, (p, _) in horizon_parents(summits, refraction=k).items()}
             self.assertEqual(mine, brute(summits, angle(k), positive=True), f'horizon parents at k={k}')
 
-    def test_the_whole_globe(self):
+    def test_the_whole_globe(self) -> None:
         for seed in range(3):
             with self.subTest(seed=seed):
                 self.check(scatter(seed, 300))
 
-    def test_a_dense_range(self):
+    def test_a_dense_range(self) -> None:
         for seed in range(3):
             with self.subTest(seed=seed):
                 self.check(scatter(seed, 400, cluster=(49.2, 20.0, 0.3)))
 
-    def test_across_the_antimeridian_and_at_a_pole(self):
+    def test_across_the_antimeridian_and_at_a_pole(self) -> None:
         for cluster in ((65.0, 180.0, 2.0), (-89.0, 0.0, 1.5), (89.5, 45.0, 0.5)):
             with self.subTest(cluster=cluster):
                 self.check(scatter(7, 300, cluster=cluster))
 
-    def test_equal_heights_and_the_highest_summit(self):
+    def test_equal_heights_and_the_highest_summit(self) -> None:
         summits = scatter(3, 200, cluster=(46.5, 9.0, 0.5))
         summits = [(k, la, lo, float(int(h / 500) * 500)) for k, la, lo, h in summits]   # many ties
         top = max(summits, key=lambda s: s[3])[0]
@@ -78,7 +84,7 @@ class ExactTests(SimpleTestCase):
             if p is not None:
                 self.assertGreater(dict((s[0], s[3]) for s in summits)[p], dict((s[0], s[3]) for s in summits)[k])
 
-    def test_only_some(self):
+    def test_only_some(self) -> None:
         summits = scatter(5, 300, cluster=(46.5, 9.0, 1.0))
         some = slope_parents(summits, keys=[1, 2, 3])
         self.assertEqual(set(some), {1, 2, 3})
@@ -86,12 +92,13 @@ class ExactTests(SimpleTestCase):
                          {k: p for k, p in brute(summits, slope, False).items() if k in (1, 2, 3)})
 
 
-def geodesics(summits):
+def geodesics(summits: Summits) -> dict[tuple[int, int], float]:
     return {(a[0], b[0]): Geodesic.WGS84.Inverse(a[1], a[2], b[1], b[2])['s12']
             for a in summits for b in summits if a[0] != b[0]}
 
 
-def brute_top(summits, score, k, apart):
+def brute_top(summits: Summits, score: Callable[[float, float, float], float], k: int,
+              apart: dict[tuple[int, int], float]) -> dict[int, list[tuple[float, int]]]:
     """ The best k scores from each summit over every other, lower ones included, best first. """
     out = {}
     for key, _, _, h in summits:
@@ -105,7 +112,7 @@ class RankingTests(SimpleTestCase):
     """ `slope_rankings` / `horizon_rankings`: the best k of the exhaustive search, scores and all. """
     K = 26
 
-    def check(self, summits, k=K):
+    def check(self, summits: Summits, k: int = K) -> None:
         apart = geodesics(summits)
         for name, mine, score in (('slope', slope_rankings(summits, k), slope),
                                   ('horizon', horizon_rankings(summits, k), angle(0.0)),
@@ -123,39 +130,39 @@ class RankingTests(SimpleTestCase):
                 self.assertEqual([q for s, q in truth[key] if s not in tied],
                                  [q for q, t in got if t not in tied], f'{name} of {key}')
 
-    def test_the_whole_globe(self):
+    def test_the_whole_globe(self) -> None:
         for seed in range(2):
             with self.subTest(seed=seed):
                 self.check(scatter(seed, 250))
 
-    def test_a_dense_range(self):
+    def test_a_dense_range(self) -> None:
         for seed in range(2):
             with self.subTest(seed=seed):
                 self.check(scatter(seed, 300, cluster=(49.2, 20.0, 0.3)))
 
-    def test_a_range_and_its_plain(self):
+    def test_a_range_and_its_plain(self) -> None:
         # Low summits far from the high ones: most of a low summit's best are lower than it,
         # and a high summit sees all of its best below the horizon.
         hills = [(k + 1000, la, lo, h / 20) for k, la, lo, h in scatter(4, 150, cluster=(47.5, 19.0, 1.5))]
         self.check(scatter(4, 150, cluster=(46.5, 9.0, 0.4)) + hills)
 
-    def test_across_the_antimeridian_and_at_a_pole(self):
+    def test_across_the_antimeridian_and_at_a_pole(self) -> None:
         for cluster in ((65.0, 180.0, 2.0), (-89.0, 0.0, 1.5)):
             with self.subTest(cluster=cluster):
                 self.check(scatter(7, 250, cluster=cluster))
 
-    def test_ties_and_a_shared_spot(self):
+    def test_ties_and_a_shared_spot(self) -> None:
         summits = scatter(3, 200, cluster=(46.5, 9.0, 0.5))
         summits = [(k, la, lo, float(int(h / 500) * 500)) for k, la, lo, h in summits]
         summits.append((999, summits[0][1], summits[0][2], 1234.0))     # on summit 0's spot
         self.check(summits)
         self.assertNotIn(999, [q for q, _ in slope_rankings(summits, 300)[0]])
 
-    def test_fewer_than_k(self):
+    def test_fewer_than_k(self) -> None:
         summits = scatter(1, 10)
         self.check(summits, k=26)
 
-    def test_only_some(self):
+    def test_only_some(self) -> None:
         summits = scatter(5, 300, cluster=(46.5, 9.0, 1.0))
         some = slope_rankings(summits, 5, keys=[1, 2, 3])
         self.assertEqual(set(some), {1, 2, 3})

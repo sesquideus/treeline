@@ -16,6 +16,9 @@ Pure: positions in, zoom levels out. Which line runs to which ancestor at a give
 the browser's business (`displayParents` in static/js/map.js).
 """
 import math
+from collections.abc import Iterable
+
+from core.functions.progress import Progress
 
 TILE = 256          # pixels across the world at zoom 0, as the web map tiles count them
 SPACING = 48        # pixels between two summits' markers, at the least
@@ -29,13 +32,16 @@ def mercator(lon, lat):
     return (lon + 180) / 360 * TILE, y * TILE
 
 
-def first_zooms(summits, spacing=SPACING, max_zoom=MAX_ZOOM):
+def first_zooms[K](summits: Iterable[tuple[K, float, float, float | None, float | None]],
+                   spacing: float = SPACING, max_zoom: int = MAX_ZOOM,
+                   progress: Progress | None = None) -> dict[K, int]:
     """
     `summits`: (key, lon, lat, prominence, altitude), prominence or altitude None if unknown.
     Returns {key: zoom}. Two summits on the very same spot never come apart; the lesser one
-    gets `max_zoom`, the closest the map goes.
+    gets `max_zoom`, the closest the map goes. `progress(done, total)`, if given, is called
+    as each of the max_zoom + 1 levels is done.
     """
-    rows = [(key, *mercator(lon, lat),
+    rows: list[tuple[K, float, float, float, float]] = [(key, *mercator(lon, lat),
              -math.inf if prominence is None else prominence,
              -math.inf if altitude is None else altitude)
             for key, lon, lat, prominence, altitude in summits]
@@ -44,10 +50,10 @@ def first_zooms(summits, spacing=SPACING, max_zoom=MAX_ZOOM):
     # From the closest level outwards: a summit's zoom is the last level, going out, at which
     # it is still shown, with every level inside it shown too.
     zoom = {key: max_zoom for key, *_ in rows}
-    hidden_below = set()        # hidden at some level already passed, so at every level out
+    hidden_below: set[K] = set()    # hidden at some level already passed, so at every level out
     for z in range(max_zoom, -1, -1):
         size = spacing / 2 ** z         # one spacing on screen, in zoom-0 pixels
-        grid = {}
+        grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
         for key, x, y, _, _ in rows:
             cx, cy = int(x // size), int(y // size)
             if key in hidden_below:
@@ -60,6 +66,8 @@ def first_zooms(summits, spacing=SPACING, max_zoom=MAX_ZOOM):
             else:
                 grid.setdefault((cx, cy), []).append((x, y))
                 zoom[key] = z
+        if progress:
+            progress(max_zoom + 1 - z, max_zoom + 1)
     return zoom
 
 
