@@ -74,6 +74,14 @@ BIG = float(os.environ.get('BIG', 5))
 # footprint check: never added as summits. [{at: [lat, lon], m, why}]
 NOT_SUMMITS = json.load(open(os.environ.get('NOT_SUMMITS', path('products', 'not-summits.json')))) \
     if os.path.exists(os.environ.get('NOT_SUMMITS', path('products', 'not-summits.json'))) else []
+# Tops a listed spike would block that are ground after all (the user, 2026-12-09: "Needles out, slot tops and ordinary
+# rocky tops in"): every run top beside an unfilled spike but a needle (within 2 m of its top at most 3 m², the ground
+# 20 m lower 10 m out every way), measured on the 1 m lidar. The hand-listed entries still block.
+ADMIT = {tuple(t) for t in json.load(open(os.environ['ADMIT']))} if os.environ.get('ADMIT') else set()
+
+
+def no_ground(top):
+    return tuple(top) not in ADMIT and any(dist(tuple(top), tuple(n['at'])) <= n['m'] for n in NOT_SUMMITS)
 # A height from the 1″ model era (an OpenStreetMap or Wikidata `ele` burned in, or the model's own) on a point
 # within 30 m of a lidar top is that top's height badly measured, not another top: moved onto it up to BIG_MODEL
 # apart (a spoil heap's OSM height can be years old). Over 20 m apart it is marked W, as the review rule says.
@@ -210,6 +218,46 @@ nodata = [t for t in tops if 'no data' in (t['source'], t.get('col_source'))]
 if nodata:
     print(f'  {len(nodata)} tops left out: their top or key col on no data (the edge of the data)')
     tops = [t for t in tops if 'no data' not in (t['source'], t.get('col_source'))]
+# Beyond the band, the global model (the user, 2026-12-08: "correct on the boundaries as far as the global model
+# allows"): a lidar top whose ground reaches the edge of the run's data (border) takes its key col and parent from a
+# 1" GEDTM30 run over a wider box (WORLD=: catchments.py world), where that run settles it: the model's top within
+# 300 m at a like prominence (a factor 2). Its parent is the run's top standing there, else the database's summit
+# there; the col is the model's, noted as less precise.
+WORLD = os.environ.get('WORLD')
+world_parent_db = {}        # run top -> the database summit the model's parent is, where the run has no top there
+if WORLD:
+    wtops = [w for w in json.load(open(WORLD))['summits'] if not w['border'] and 'col' in w]
+    w_near = Near(wtops, lambda w: w['top'])
+    by_pos0 = {tuple(t['top']): t for t in tops}
+    run_near = Near(tops, lambda t: t['top'])
+    from mountains.models import Summit as _S
+    _db = list(_S.objects.select_related('point'))
+    _db_near = Near(_db, lambda s: (s.point.location.y, s.point.location.x))
+    settled_by_model = 0
+    for t in tops:
+        if not t['border'] or t['source'] in MODEL:
+            continue
+        w = next((w for w in w_near.all(tuple(t['top']), 300)
+                  if abs(math.log((w['prom'] + 20) / (t['prom'] + 20))) <= math.log(2)), None)
+        if w is None or w['col_h'] >= t['h']:
+            continue
+        par = None
+        if 'parent' in w:
+            q = next((q for q in run_near.all(tuple(w['parent']), 300) if q['h'] > t['h']), None)
+            if q is not None:
+                par = q['top']
+            else:
+                d = next((d for d in _db_near.all(tuple(w['parent']), 300)), None)
+                if d is not None:
+                    world_parent_db[tuple(t['top'])] = d
+        t.update(col=w['col'], col_h=w['col_h'], col_source='GEDTM30', border=False, parent_proven=True,
+                 model_settled=True, prom=round(t['h'] - w['col_h'], 2))
+        if par is not None:
+            t['parent'] = par
+        else:
+            t.pop('parent', None)
+        settled_by_model += 1
+    print(f'  {settled_by_model} border tops settled by the 1" model (WORLD)')
 unconverted = 0
 for t in tops:
     t['model'] = t['source'] in MODEL
@@ -333,6 +381,9 @@ def parent_ref(t, proven=True):
     the database has no parent for: a summit with a key col and no parent is admissible only at the
     border (the user, 2026-11-26), and those are listed for review.
     """
+    if tuple(t['top']) in world_parent_db and 'parent' not in t:
+        d = world_parent_db[tuple(t['top'])]
+        return dict(pk=d.pk, name=d.point.name)
     if 'parent' not in t or (proven and not t['parent_proven']):
         return None
     k = tuple(t['parent'])
@@ -345,8 +396,8 @@ def parent_ref(t, proven=True):
     s = twin(pt) or named_db(k, FAR_NAMED)
     if s is not None and egm(s.point) > t['h']:         # higher than the child, as a parent must be
         return dict(pk=s.pk, name=s.point.name)
-    no_ground = any(dist(pt['top'], tuple(n['at'])) <= n['m'] for n in NOT_SUMMITS)
-    if not (pt['model'] or s is not None or no_ground or ('col' in pt and dist(pt['top'], pt['col']) < NEEDLE)):
+    no_ground_ = no_ground(pt['top'])
+    if not (pt['model'] or s is not None or no_ground_ or ('col' in pt and dist(pt['top'], pt['col']) < NEEDLE and tuple(pt['top']) not in ADMIT)):
         return dict(new=ensure(pt, 'the parent of a summit there'))
     # No new summit beyond the lidar, nor where the database may hold it: the next one up the run's chain,
     # higher and more prominent still, rather than none (a summit lacks a parent only at the border).
@@ -374,10 +425,110 @@ def crosses(s, t, kc, pr):
 SKIP = set(filter(None, os.environ.get('SKIP', '').split(',')))     # countries another changeset checks
 checked = [s for s in summits if any(c.code in COUNTRIES for c in s.point.countries.all())
            and not any(c.code in SKIP for c in s.point.countries.all())]
-# matching: a top at its height within 30 m, else within 300 m (moved), else the nearest within 30 m
+# The override (the user, 2026-12-08: "All seem to be artifacts of the old run. Override."): on lidar ground the run's
+# heights, positions, key cols and parents win over the old (GEDTM30-era) ones, also over lists' and models'
+# prominences; the R flag and the PROTECTED surveys still stand, and hand-entered prominences go to review.
+PAIRS = os.environ.get('PAIRS')
+OVERRIDE = bool(os.environ.get('OVERRIDE'))
+NO_TOP = os.environ.get('NO_TOP')
+OVERRIDABLE = LISTS | {'Copernicus GLO-30'}
+STANDS_FOR = 2500           # m: the lidar top a misplaced old point stands for, at a like prominence (a factor 2)
+merges, minors = [], []
+
+
+def like(a, b):
+    return abs(math.log((a + 20) / (b + 20))) <= math.log(2)
+
+
+def base_name(n):
+    return re.sub(r' \(\d+\)$', '', n) if n else n
+
+
+def no_top_plan(checked, pmap):
+    """
+    The database summits with no run top (no_top.py, NO_TOP): pairs added to `pmap` (a run top nearby; a free top a
+    misplaced point stands for), `minors` (a real top under the threshold: its measured key col and parent) and
+    `merges` (an old point whose lidar top another summit holds: unnamed, merged into it; named, as OpenStreetMap
+    places the name). The rest is for review. A real summit is never lost: when in doubt, kept.
+    """
+    if not NO_TOP:
+        return
+    by = {s.pk: s for s in checked}
+    held = {k: pk for pk, k in pmap.items()}
+    lidar_top = lambda t: not t['model'] and not t['border']
+    for x in json.load(open(NO_TOP)):
+        s = by.get(x['pk'])
+        if s is None or not x.get('in'):
+            continue
+        if x['kind'] == 'run_top_near' and tuple(x['top']) in by_pos and tuple(x['top']) not in held:
+            pmap[s.pk] = held_k = tuple(x['top'])
+            held[held_k] = s.pk
+            review['override: onto the run top within 150 m (its height changed)'].append(dict(summit=label(s), m=x['top_m']))
+            continue
+        if x['kind'] == 'minor' and abs(x['db_h'] - x['top_h']) <= 5:
+            minors.append((s, x))
+            continue
+        if x['kind'] not in ('minor', 'slope'):
+            review['override: no top, unresolved (left as it is)'].append(dict(summit=label(s), why=x.get('why')))
+            continue
+        # misplaced: the lidar top it stands for, free first
+        p = s.prominence
+        cands = sorted((dist(x['at'], t['top']), t) for t in top_near.all(tuple(x['at']), STANDS_FOR)
+                       if lidar_top(t) and p and like(t['p'], p))
+        free = [(d, t) for d, t in cands if tuple(t['top']) not in held]
+        if free:
+            d, t = free[0]
+            pmap[s.pk] = k = tuple(t['top'])
+            held[k] = s.pk
+            review['override: misplaced, onto the free lidar top it stands for'].append(
+                dict(summit=label(s), m=round(d), alt=s.point.altitude, lidar=t['alt'], p_db=round(p, 1), p_lidar=t['p']))
+            continue
+        if not cands:
+            review['override: no lidar top of its prominence (left as it is)'].append(
+                dict(summit=label(s), alt=s.point.altitude, p=round(p or 0, 1), source=src(s.point)))
+            continue
+        d, t = cands[0]
+        holder = by.get(held[tuple(t['top'])])
+        if holder is None or holder.pk == s.pk:
+            review['override: misplaced, its top held outside the countries checked'].append(dict(summit=label(s)))
+            continue
+        what = dict(summit=label(s), alt=s.point.altitude, p=round(p or 0, 1), holder=label(holder), m=round(d))
+        if not s.point.name:
+            merges.append(dict(drop=s, keep=holder, why=f'an old point {round(d)} m off the lidar top {holder} holds'))
+            review['override: unnamed duplicate merged into the summit holding its top'].append(what)
+            continue
+        osm = [q for q in peak_near.all(tuple(x['at']), 3000) if base_name(q.get('name')) == base_name(s.point.name)]
+        if not osm:
+            review['override: named duplicate, its name not in OpenStreetMap near it (left as it is)'].append(what)
+            continue
+        q = osm[0]
+        if dist((q['lat'], q['lon']), t['top']) <= 100:
+            if holder.point.name and base_name(holder.point.name) != base_name(s.point.name):
+                review['override: named duplicate, OpenStreetMap puts its name on a top named otherwise (left)'].append(
+                    dict(what, osm=[q['lat'], q['lon']]))
+            else:
+                merges.append(dict(drop=s, keep=holder, take_name=True,
+                                   why=f'its name stands on the lidar top {holder} holds (OpenStreetMap)'))
+                review['override: named duplicate merged, the name onto the lidar top (OpenStreetMap)'].append(what)
+        else:
+            review['override: named duplicate, OpenStreetMap puts the name on a top of its own (to measure)'].append(
+                dict(what, osm=[q['lat'], q['lon']]))
+
+
 claimed = collections.defaultdict(list)
 pairs = []
-for s in sorted(checked, key=lambda s: -egm(s.point)):
+if PAIRS:
+    # joint_db.py's matching (one top to one summit, by distance, height and prominence as far as each source can be
+    # off), plus the no-top step's (no_top.py): a run top nearby, or a free top a misplaced point stands for
+    pmap = {int(k): tuple(v) for k, v in json.load(open(PAIRS)).items()}
+    no_top = no_top_plan(checked, pmap)
+    for s in sorted(checked, key=lambda s: -egm(s.point)):
+        k = pmap.get(s.pk)
+        if k is not None and k in by_pos:
+            claimed[k].append(s)
+            pairs.append((s, by_pos[k]))
+# matching: a top at its height within 30 m, else within 300 m (moved), else the nearest within 30 m
+for s in ([] if PAIRS else sorted(checked, key=lambda s: -egm(s.point))):
     h = egm(s.point)
     tol = 1.5 if s.point.altitude_egm2008 is not None else 3
     near = top_near.all(pos(s), FAR_LEVEL)
@@ -412,7 +563,7 @@ for s, t in pairs:
     if d > SAME:
         review['moved onto its top, more than 30 m (applied)'].append(dict(
             summit=label(s), m=round(d), alt=p.altitude, lidar=t['alt']))
-    era = src(p) in MODEL_ERA and d <= NEAR_MODEL and abs(dh) <= BIG_MODEL
+    era = (OVERRIDE or src(p) in MODEL_ERA and d <= NEAR_MODEL) and abs(dh) <= BIG_MODEL and p.altitude_review != 'R'
     if abs(dh) > BIG and era:
         review['model-era height moved onto its lidar top (applied)'].append(dict(
             summit=label(s), alt=p.altitude, lidar=t['alt'], m=round(d, 1), source=src(p)))
@@ -449,7 +600,7 @@ for s, t in pairs:
     kc_datum = kc.altitude_datum.code if kc and kc.altitude_datum_id else None
     col_update = kc is not None and src(kc) not in PROTECTED | NATIVE and (
         abs(kc.altitude - t['col_alt']) >= 0.05 or kc_datum != t['col_datum'])
-    if col_update and col_dh > BIG and same_col and src(kc) not in MODEL_ERA:   # a model's col: the lidar's wins
+    if col_update and col_dh > BIG and same_col and src(kc) not in MODEL_ERA and not OVERRIDE:   # a model's col: the lidar's wins
         review['key col height off by more than 5 m'].append(dict(
             summit=label(s), col=kc.name, col_db=kc.altitude, col_lidar=t['col_alt'], col_m=round(col_d),
             col_source=src(kc)))
@@ -467,7 +618,7 @@ for s, t in pairs:
     if BORDER_ONLY and not crosses(s, t, kc, pr):
         review['inland: differs from the database, not from data beyond the border (not applied)'].append(what)
         continue
-    if not (auto(psrc) or (psrc in LISTS and abs(t['p'] - (s.prominence or 0)) <= LIST_DP)):
+    if not (auto(psrc) or (OVERRIDE and psrc in OVERRIDABLE) or (psrc in LISTS and abs(t['p'] - (s.prominence or 0)) <= LIST_DP)):
         review['key col or parent set by hand, or far from a list\'s'].append(what)
         continue
     taken = Col.objects.filter(point__location__dwithin=(Point(t['col'][1], t['col'][0], srid=4326), Dm(m=SAME)),
@@ -497,6 +648,49 @@ for s, t in pairs:
         link['parent_at'] = dict(lat=k[0], lon=k[1])
     relinks.append(link)
 
+# The minor tops (no_top.py): a database summit on a real top under the run's threshold keeps its place and takes
+# its measured key col and parent (Krepiec: its prominence had been its neighbour's).
+for s, x in minors:
+    psrc = s.prominence_source.name if s.prominence_source_id else None
+    if not (auto(psrc) or (OVERRIDE and psrc in OVERRIDABLE)):
+        review['override: minor top, prominence set by hand (left as it is)'].append(dict(summit=label(s), source=psrc))
+        continue
+    if not x.get('parent') or tuple(x['parent']) not in by_pos:
+        review['override: minor top, no parent within 1.5 km (left as it is)'].append(dict(summit=label(s), p=x['prom']))
+        continue
+    pt = by_pos[tuple(x['parent'])]
+    if pt['model']:
+        continue
+    lat, lon = x['top']
+    cs = countries_at(lat, lon, COUNTRY.get(pt['source']))
+    alt, datum = height(lat, lon, x['top_h'], cs, pt['source'])
+    clat, clon = x['col']
+    ccs = countries_at(clat, clon, COUNTRY.get(pt['source']))
+    calt, cdatum = height(clat, clon, x['col_h'], ccs, pt['source'])
+    if alt is None or calt is None:
+        continue
+    p = s.point
+    if src(p) not in PROTECTED and src(p) not in NATIVE and p.altitude_review != 'R' and (
+            x['top_m'] > 1 or abs(alt - p.altitude) >= 0.05):
+        points.append(fix(p, lat, lon, alt, datum, dataset(pt['source'], lat, lon), x['top_h']))
+    pr = parent_ref(dict(parent=x['parent'], parent_proven=True, h=x['top_h'], top=x['top'], p=x['prom']))
+    if pr is None:
+        review['override: minor top, its parent could not be placed (left as it is)'].append(dict(summit=label(s)))
+        continue
+    link = dict(summit=s.pk, summit_name=p.name, key_col=dict(new=dict(
+        lat=clat, lon=clon, altitude=calt, datum=cdatum, source=dataset(pt['source'], clat, clon), name=None, names=[],
+        countries=ccs)))
+    link_colh[s.pk] = x['col_h']
+    if 'pk' in pr:
+        link['parent'] = pr
+    else:
+        k = next(k for k, e in new.items() if e['key'] == pr['new'])
+        link['parent_at'] = dict(lat=k[0], lon=k[1])
+    relinks.append(link)
+    review['override: minor top, its measured key col and parent'].append(dict(
+        summit=label(s), p_db=round(s.prominence or 0, 1), p_lidar=x['prom'], parent=pr.get('name') or pr.get('new')))
+
+
 def p_min(t):
     if t['p'] >= P_MIN or t['p'] < P_LOW:
         return P_MIN if t['p'] < P_LOW else P_LOW
@@ -507,15 +701,17 @@ def p_min(t):
 
 
 for t in sorted(tops, key=lambda t: -t['p']):
-    if any(dist(tuple(t['top']), tuple(n['at'])) <= n['m'] for n in NOT_SUMMITS):
+    if no_ground(t['top']):
         review['a top listed as no ground (not added)'].append(dict(top=t['top'], h=t['h'], p=t['p']))
         continue
     if t['p'] < p_min(t) or t['border'] or t['model'] or t['country'] not in NEW or \
-            ('col' in t and dist(t['top'], t['col']) < NEEDLE):
+            ('col' in t and dist(t['top'], t['col']) < NEEDLE and tuple(t['top']) not in ADMIT):
         continue
     if tuple(t['top']) in claimed or db_near(tuple(t['top']), SAME) is not None:
         continue
     named = named_db(tuple(t['top']), FAR_NAMED) if FAR_NAMED > 0 else None
+    if PAIRS and named is not None and named.pk in matched:
+        named = None        # that summit holds a top of its own (one top to one summit): this is another peak, added
     tw = twin(t)
     if tw:
         review['new top beside a database summit of its height (held: the same peak?)'].append(dict(
@@ -663,6 +859,18 @@ moved_to = {p['point']: [p['lat'], p['lon']] for p in points}
 final = lambda pk: moved_to.get(pk, where[pk])
 for p in points:
     p['was'] = where[p['point']]
+
+# The duplicates (no_top.py): applied after the fixes, by position (ids differ between databases).
+cur = {q.pk: [round(q.location.y, 7), round(q.location.x, 7)]
+       for q in NamedPoint.objects.filter(pk__in=[m['drop'].point_id for m in merges] + [m['keep'].point_id for m in merges])}
+merge_ops = []
+for m in merges:
+    op = dict(drop=dict(at=cur[m['drop'].point_id], name=m['drop'].point.name),
+              keep=dict(at=moved_to.get(m['keep'].point_id, cur[m['keep'].point_id]), name=m['keep'].point.name),
+              why=m['why'])
+    if m.get('take_name') and not m['keep'].point.name:
+        op['take_name'] = True
+    merge_ops.append(op)
 for l in relinks:
     l['summit_was'] = final(summit_point[l['summit']])
     if 'point' in l['key_col']:
@@ -695,6 +903,7 @@ if any(t['source'] in AS_GIVEN or t.get('col_source') in AS_GIVEN for t in tops)
 json.dump(dict(meta, summits=ordered), open(os.path.join(D, 'changeset-summits.json'), 'w'), indent=1, ensure_ascii=False)
 json.dump(dict(meta, points=points, relinks=relinks), open(os.path.join(D, 'changeset-fixes.json'), 'w'),
           indent=1, ensure_ascii=False)
+json.dump(dict(meta, merges=merge_ops), open(os.path.join(D, 'changeset-merges.json'), 'w'), indent=1, ensure_ascii=False)
 json.dump(review, open(os.path.join(D, 'review.json'), 'w'), indent=1, ensure_ascii=False)
 print(f'{len(checked)} summits in {",".join(COUNTRIES)}; {len(points)} points re-measured; {len(relinks)} relinks; '
       f'{len(new)} new summits ({collections.Counter(e["countries"][0] for e in new.values())})')
