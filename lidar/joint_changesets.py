@@ -246,7 +246,9 @@ if nodata:
 WORLD = os.environ.get('WORLD')
 world_parent_db = {}        # run top -> the database summit the model's parent is, where the run has no top there
 if WORLD:
-    wtops = [w for w in json.load(open(WORLD))['summits'] if not w['border'] and 'col' in w]
+    wall = json.load(open(WORLD))['summits']
+    wby = {tuple(w['top']): w for w in wall}
+    wtops = [w for w in wall if not w['border'] and 'col' in w]
     w_near = Near(wtops, lambda w: w['top'])
     by_pos0 = {tuple(t['top']): t for t in tops}
     run_near = Near(tops, lambda t: t['top'])
@@ -261,15 +263,27 @@ if WORLD:
                   if abs(math.log((w['prom'] + 20) / (t['prom'] + 20))) <= math.log(2)), None)
         if w is None or w['col_h'] >= t['h']:
             continue
-        par = None
-        if 'parent' in w:
-            q = next((q for q in run_near.all(tuple(w['parent']), 300) if q['h'] > t['h']), None)
-            if q is not None:
-                par = q['top']
-            else:
-                d = next((d for d in _db_near.all(tuple(w['parent']), 300)), None)
-                if d is not None:
-                    world_parent_db[tuple(t['top'])] = d
+        # Its parent: up the model's line chain (which way the ground rises), the first top higher and more prominent,
+        # each judged by the run's (lidar) height and prominence where the run has it, the model's only where not. The
+        # model's own parent judged by the model's prominences: it reads sharp summits low and passes them over
+        # (2026-12-15: Sněžka under Hoher Riffler, Parseierspitze 85 m low on the model).
+        par, p_new, q, steps = None, t['h'] - w['col_h'], w.get('line'), 0
+        while q and steps < 1000:
+            steps += 1
+            wq = wby.get(tuple(q))
+            if wq is None:
+                break
+            r = next((r for r in run_near.all(tuple(q), 300) if abs(r['h'] - wq['h']) < 150), None)
+            qh, qp = (r['h'], r['prom']) if r is not None else (wq['h'], wq['prom'])
+            if qh > t['h'] and qp is not None and qp > p_new:
+                if r is not None:
+                    par = r['top']
+                else:
+                    d = next((d for d in _db_near.all(tuple(q), 300)), None)
+                    if d is not None:
+                        world_parent_db[tuple(t['top'])] = d
+                break
+            q = wq.get('line')
         t.update(col=w['col'], col_h=w['col_h'], col_source='GEDTM30', border=False, parent_proven=True,
                  model_settled=True, prom=round(t['h'] - w['col_h'], 2))
         if par is not None:

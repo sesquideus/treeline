@@ -488,6 +488,19 @@ class MergeTests(TestCase):
         ApplyTests.run_it(self, self.data())
         self.assertIn('0 merged', ApplyTests.run_it(self, self.data()))
 
+    def test_the_keeper_never_becomes_its_own_parent(self):
+        # the keeper's isolation and horizon parent was the duplicate (Monte del Papa, 2026-12-15): it takes the
+        # duplicate's own, not itself
+        src = Source.objects.get_or_create(name='GEDTM30')[0]
+        Summit.objects.filter(pk=self.keep.pk).update(isolation_parent=self.drop, horizon_parent=self.drop,
+                                                      nearest_higher_point=self.drop.point.location, isolation_source=src)
+        Summit.objects.filter(pk=self.drop.pk).update(isolation_parent=self.parent, horizon_parent=None,
+                                                      nearest_higher_point=self.parent.point.location, isolation_source=src)
+        ApplyTests.run_it(self, self.data())
+        self.keep.refresh_from_db()
+        self.assertEqual(self.keep.isolation_parent, self.parent)
+        self.assertIsNone(self.keep.horizon_parent)
+
 
 class IsolationTests(TestCase):
     """The nearest higher point and isolation parent, the parent found by position."""
@@ -1063,6 +1076,15 @@ class BatchTests(TestCase):
         self.small.refresh_from_db()
         self.assertEqual(self.small.prominence_parent, self.weiss)
         self.assertIn('1 parents climbed', out)
+
+    def test_a_deferred_climb_leaves_the_parent_for_the_last_file(self):
+        # the points and new summits of a build come before its relinks: no climb then (--defer-climb)
+        NamedPoint.objects.filter(pk=self.small.point.pk).update(altitude=3995.0)
+        NamedPoint.objects.filter(pk=self.small.key_col.point.pk).update(altitude=3900.0)
+        out = ApplyTests.run_it(self, self.relinks(), '--batch', '--defer-climb')
+        self.small.refresh_from_db()
+        self.assertEqual(self.small.prominence_parent, self.lagg)
+        self.assertNotIn('parents climbed', out)
 
     def test_two_each_the_others_parent_fall_back_to_the_old_one(self):
         # The run's parents contradict each other: Weissmies under Lagginhorn and Lagginhorn under Weissmies.

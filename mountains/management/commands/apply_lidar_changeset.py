@@ -61,12 +61,18 @@ class Command(BaseCommand):
         parser.add_argument('--batch', action='store_true',
                             help="relinks as one batch: assigned all, then the whole forest made consistent "
                                  "(each summit's parent the first one up its chain higher and more prominent than it)")
+        parser.add_argument('--defer-climb', action='store_true',
+                            help="with --batch: do not make the forest consistent at the end of this file; the last file "
+                                 "of a build does it. The points and the new summits of a build are applied before its "
+                                 "relinks: a parent climbed then is judged by key cols not yet moved, and passed over for good "
+                                 "(2026-12-15: 6115 climbs in South America's points file)")
         parser.add_argument('--refresh-map', action='store_true',
                             help='rebuild the map zoom table at the end (about 25 s); otherwise run '
                                  '`manage.py refresh_map_zooms` once after the last changeset')
 
-    def handle(self, path, dry_run=False, author=None, refresh_map=False, batch=False, **options):
+    def handle(self, path, dry_run=False, author=None, refresh_map=False, batch=False, defer_climb=False, **options):
         self.batch = batch
+        self.defer_climb = defer_climb
         # The parent each relinked summit had: where the run's parents contradict each other (two summits
         # each the other's), consistent() falls back to the chain as it was.
         self.old_parent = {}
@@ -120,7 +126,7 @@ class Command(BaseCommand):
                     self.line_parent(lp)
                 for cc in data.get('countries', []):
                     self.set_countries(cc)
-                if self.batch:
+                if self.batch and not self.defer_climb:
                     self.consistent()
                 if dry_run:
                     raise DryRun
@@ -798,10 +804,23 @@ class Command(BaseCommand):
         for n in PointName.objects.filter(point=drop):
             if PointName.objects.filter(point=keep, language=n.language, name=n.name).exists():
                 n.delete()
+        # the dropped summit's own parents, before anything is re-pointed: where the keeper's parent was the
+        # duplicate, it takes the duplicate's (2026-12-15: Monte del Papa its own isolation and horizon parent)
+        own = {}
+        if dropped_summit is not None:
+            own = {f.attname: getattr(dropped_summit, f.attname) for f in Summit._meta.concrete_fields
+                   if f.is_relation and f.related_model is Summit}
         for old, new in pairs:
             for rel in old._meta.related_objects:
                 if rel.one_to_many and not rel.related_model._meta.auto_created:     # every FK to it
                     rel.related_model._default_manager.filter(**{rel.field.name: old}).update(**{rel.field.name: new})
+        if dropped_summit is not None:
+            selfs = {a: v for a, v in own.items() if Summit.objects.filter(pk=kept_summit.pk, **{a: kept_summit.pk}).exists()}
+            for a, v in selfs.items():
+                v = None if v in (kept_summit.pk, dropped_summit.pk) else v
+                Summit.objects.filter(pk=kept_summit.pk).update(**{a: v})
+                if v is None and a == 'isolation_parent_id':
+                    Summit.objects.filter(pk=kept_summit.pk).update(isolation_name=None)
         if m.get('take_position'):
             keep.location, keep.altitude = drop.location, drop.altitude
             keep.altitude_datum, keep.source = drop.altitude_datum, drop.source
