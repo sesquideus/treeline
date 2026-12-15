@@ -2,7 +2,7 @@
 The database's points against OpenStreetMap's borders (`lidar/borders.py`): a changeset (`countries`)
 setting each point's countries as the outlines on disk say, for apply_lidar_changeset.
 
-    BOX=minlon,minlat,maxlon,maxlat OUT=countries.json [TOL=100] \
+    [BOX=minlon,minlat,maxlon,maxlat] OUT=countries.json [TOL=100] \
         uv run python manage.py shell < lidar/border_countries.py
 
 A point is decided only where the outlines settle it: inside an outlined country (well away from
@@ -22,14 +22,15 @@ from mountains.models import NamedPoint
 sys.path.insert(0, os.path.join(os.getcwd(), 'lidar'))
 from borders import Borders, TOL  # noqa: E402
 
-box = [float(v) for v in os.environ['BOX'].split(',')]
+box = [float(v) for v in os.environ['BOX'].split(',')] if os.environ.get('BOX') else None   # none: every point
 OUT = os.environ['OUT']
 b = Borders(tol=float(os.environ.get('TOL', TOL)))
 outlined = set(b.codes)
 print(len(outlined), 'outlines:', ' '.join(sorted(outlined)), flush=True)
 
 changes, none, stats = [], [], Counter()
-pts = NamedPoint.objects.filter(location__intersects=Polygon.from_bbox(box)).prefetch_related('countries')
+pts = NamedPoint.objects.all() if box is None else NamedPoint.objects.filter(location__intersects=Polygon.from_bbox(box))
+pts = pts.prefetch_related('countries')
 for p in pts.iterator(chunk_size=5000):
     have = {c.code for c in p.countries.all()}
     lat, lon = p.location.y, p.location.x
@@ -37,6 +38,9 @@ for p in pts.iterator(chunk_size=5000):
     # (minus any outlined country), standing in for the coarse map
     want = b.decide(lat, lon, lambda exclude: have - exclude)
     if want == have:
+        continue
+    if have - want - outlined:      # a territory with no outline of its own (nc, tf, hk…) inside its sovereign's
+        stats['kept: territory without an outline'] += 1
         continue
     row = dict(point=p.pk, name=p.name, was=[lat, lon], countries=sorted(want), had=sorted(have))
     if not want:

@@ -254,6 +254,20 @@ def run(args):
             cov = tm.Coverage(T, box)
             state['holes'] = tm.HoleTerrain(box, cov)
         state.update(radius=args.radius or 15.0, on_top_m=100.0, near_m=40.0, max_window=args.max_window or 2048, ascent_m=60.0, noise=0.0, max_dz=20.0, own_m=150.0, own_dz=15.0)
+    # Each chunk's outcomes are appended to OUT/partial.jsonl as it finishes, and a rerun skips the summits there:
+    # a run cut off (the OOM killer at 88% on 2026-12-10) loses minutes, not hours.
+    partial = os.path.join(args.out, 'partial.jsonl')
+    done = []
+    if os.path.exists(partial):
+        with open(partial) as f:
+            for line in f:
+                try:
+                    done.append(json.loads(line))
+                except ValueError:      # a line cut off by the kill
+                    pass
+        have = {r['pk'] for r in done}
+        todo = [s for s in todo if s['pk'] not in have]
+        print(f'{len(done)} outcomes from an earlier attempt kept; {len(todo)} summits left', flush=True)
     # nearby summits together, so each worker's caches serve its chunk
     todo.sort(key=lambda s: (round(s['point']['lat'] / 0.1), s['point']['lon']))
     chunks = [todo[i:i + args.chunk] for i in range(0, len(todo), args.chunk)]
@@ -263,15 +277,23 @@ def run(args):
                                 if lat0 - 1 <= s['point']['lat'] <= lat1 + 1 and lon0 - 1 <= s['point']['lon'] <= lon1 + 1])
     t0 = time.time()
     out = []
-    if args.jobs <= 1:
-        init(state)
-        for c in tqdm(chunks, unit='chunk', mininterval=30):
-            out += chunk_job(c)
-    else:
-        ctx = mp.get_context('fork')
-        with ctx.Pool(args.jobs, initializer=init, initargs=(state,)) as pool:
-            for res in tqdm(pool.imap_unordered(chunk_job, chunks), total=len(chunks), unit='chunk', mininterval=30):
-                out += res
+    with open(partial, 'a') as log:
+        def keep(res):
+            for r in res:
+                log.write(json.dumps(r, ensure_ascii=False) + '\n')
+            log.flush()
+            out.extend(res)
+        if args.jobs <= 1:
+            init(state)
+            for c in tqdm(chunks, unit='chunk', mininterval=30):
+                keep(chunk_job(c))
+        else:
+            ctx = mp.get_context('fork')
+            # a worker is replaced after --tasks chunks: its tile caches and windows do not pile up
+            with ctx.Pool(args.jobs, initializer=init, initargs=(state,), maxtasksperchild=args.tasks) as pool:
+                for res in tqdm(pool.imap_unordered(chunk_job, chunks), total=len(chunks), unit='chunk', mininterval=30):
+                    keep(res)
+    out = done + out
     json.dump(out, open(os.path.join(args.out, 'results.json'), 'w'), ensure_ascii=False, indent=0)
     if args.merge:
         new = {r['pk']: r for r in out}
@@ -335,7 +357,11 @@ def changeset(args):
         parent = r.get('parent')
         had = s.get('nhp')
         manual = had is not None and s.get('isolation_source') not in ours | {'DMR 5.0'}
-        if parent is None and had is not None:
+        kept_parent = db.get(s.get('isolation_parent_pk')) if s.get('isolation_parent_pk') else None
+        stale = kept_parent is not None and kept_parent['point']['egm'] is not None and s['point']['egm'] is not None \
+            and kept_parent['point']['egm'] <= s['point']['egm']
+        if parent is None and had is not None and not stale:
+            # (a kept parent no longer higher is no isolation: the measured ground goes in alone, 2026-12-15)
             counts['climb_failed_kept'] += 1
             unresolved.append(dict(r, kept='the database\'s isolation (the climb found no parent)'))
             continue
@@ -401,6 +427,7 @@ def main():
         p.add_argument('--margin', type=float, default=30.0, help='m: GLO-30 this close below a summit may hide higher ground')
         p.add_argument('--jobs', type=int, default=8)
         p.add_argument('--chunk', type=int, default=40)
+        p.add_argument('--tasks', type=int, default=50, help='chunks a worker does before it is replaced')
         p.add_argument('--max-window', type=int, help='cells a side the climb may grow its window to')
         p.add_argument('--reclimb', action='store_true',
                        help='only the NHN: climb from each summit\'s stored nearest higher point (country may be all)')

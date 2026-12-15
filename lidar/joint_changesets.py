@@ -80,13 +80,29 @@ NOT_SUMMITS = json.load(open(os.environ.get('NOT_SUMMITS', path('products', 'not
 ADMIT = {tuple(t) for t in json.load(open(os.environ['ADMIT']))} if os.environ.get('ADMIT') else set()
 
 
+# The list on a 0.01° grid (about 1 km; every radius is at most 60 m): a top is checked against the entries of its own
+# cell and the eight around it, not all of them (53705 entries against 1.6M tops was weeks of distances, 2026-12-15).
+_NOT_GRID = collections.defaultdict(list)
+for _n in NOT_SUMMITS:
+    _NOT_GRID[(round(_n['at'][0], 2), round(_n['at'][1], 2))].append(_n)
+
+
 def no_ground(top):
-    return tuple(top) not in ADMIT and any(dist(tuple(top), tuple(n['at'])) <= n['m'] for n in NOT_SUMMITS)
+    if tuple(top) in ADMIT:
+        return False
+    la, lo = round(top[0], 2), round(top[1], 2)
+    return any(dist(tuple(top), tuple(n['at'])) <= n['m']
+               for dy in (-0.01, 0, 0.01) for dx in (-0.01, 0, 0.01)
+               for n in _NOT_GRID.get((round(la + dy, 2), round(lo + dx, 2)), ()))
 # A height from the 1″ model era (an OpenStreetMap or Wikidata `ele` burned in, or the model's own) on a point
 # within 30 m of a lidar top is that top's height badly measured, not another top: moved onto it up to BIG_MODEL
 # apart (a spoil heap's OSM height can be years old). Over 20 m apart it is marked W, as the review rule says.
 MODEL_ERA = {'OpenStreetMap', 'Wikidata', 'GEDTM30 v1.2 (OpenGeoHub, CC BY 4.0)', 'FABDEM V1-2', 'Copernicus GLO-30'}
-NEAR_MODEL = 100.0          # m: a model-era point this near a lidar top is that top (1″ cells, OSM offsets)
+NEAR_MODEL = float(os.environ.get('NEAR_MODEL', 100))   # m: a model-era point this near a lidar top is that top (1″ cells, OSM offsets)
+# MODEL_TRUTH=1: the run is the 1″ model, and it is authoritative over a region the database holds only from an
+# earlier model (South America from Copernicus GLO-30, a surface model, redone on GEDTM30 on 2026-12-11): its tops are
+# treated as a lidar run's (measured, new summits added), and the earlier model's prominences give way to it.
+MODEL_TRUTH = bool(os.environ.get('MODEL_TRUTH'))
 BIG_MODEL = float(os.environ.get('BIG_MODEL', 1e9))   # no cap: inside the lidar, the model decides nothing
 LIST_DP = float(os.environ.get('LIST_DP', 30))
 PROTECTED = {'Państwowy zasób geodezyjny i kartograficzny', 'Výskum a ochrana Malej Fatry 2017'}
@@ -96,6 +112,8 @@ AUTO = {'DMR 5.0', 'manual measurement from Freemap Slovakia', 'guess', None, 'W
         'DMR 5.0 and NMT EVRF2007 (joint)', 'Joint lidar 1 m (DMR 5.0, DMR 5G, ALS-DGM)', JOINT,
         # computed from a terrain model by an earlier run: the joint 1 m run measures them better
         'DMR 5G (ČÚZK)', 'ALS-DGM (BEV)', 'NMT EVRF2007 (PL)', 'NMT KRON86 (older) (PL)', MODEL_DATASET}
+if MODEL_TRUTH:
+    AUTO |= {'Copernicus GLO-30', 'FABDEM V1-2'}
 auto = lambda name: name in AUTO or bool(name and re.match(r'DGM1 .* \(DE\)$', name))
 LISTS = {'Peaklist', 'FABDEM V1-2'}
 NATIVE = {'DMR 5.0'}        # measured on the native grid: the joint grid (resampled to EPSG:3035) re-measures it worse
@@ -109,6 +127,8 @@ DATASET = {'DMR 5.0 (SK)': 'DMR 5.0', 'DMR 5G (CZ)': 'DMR 5G (ČÚZK)', 'ALS-DGM
            'NMT EVRF2007 (PL)': 'NMT EVRF2007 (PL)', 'NMT KRON86 (PL)': 'NMT KRON86 (older) (PL)',
            'GEDTM30': MODEL_DATASET}
 LANG = {'sk': 'sk', 'cz': 'cs', 'at': 'de', 'pl': 'pl', 'de': 'de', 'fr': 'fr', 'it': 'it', 'si': 'sl', 'ch': 'de'}
+LANG.update({c: 'es' for c in ('ar', 'cl', 'bo', 'pe', 'ec', 'co', 've', 'py', 'uy', 'pa', 'cr')})
+LANG.update(br='pt', gy='en', sr='nl', fk='en')
 # The Alpine sources (`joint.INDEXED`): each labelled as `joint.NAMES` has it, its points named after it.
 import joint as _joint  # noqa: E402
 for _k, _c in _joint.CODES.items():
@@ -260,7 +280,7 @@ if WORLD:
     print(f'  {settled_by_model} border tops settled by the 1" model (WORLD)')
 unconverted = 0
 for t in tops:
-    t['model'] = t['source'] in MODEL
+    t['model'] = t['source'] in MODEL and not MODEL_TRUTH
     t['countries'] = countries_at(*t['top'], COUNTRY[t['source']])
     t['country'] = COUNTRY[t['source']] or (t['countries'][0] if t['countries'] else None)
     t['dataset'] = dataset(t['source'], *t['top'])
@@ -303,6 +323,7 @@ egm = lambda p: p.altitude_egm2008 if p.altitude_egm2008 is not None else p.alti
 
 review = collections.defaultdict(list)
 points, relinks, new = [], [], {}
+islands, promoted = [], set()      # summits made their island's high point
 swaps = []      # relinks whose 1 m col another summit holds: decided once every relink is known
 link_colh = {}              # relinked summit pk -> its key col's EGM2008 height after the change
 
@@ -359,7 +380,7 @@ def ensure(t, why):
     if 'col' in t:
         entry['col'] = dict(lat=t['col'][0], lon=t['col'][1], name=None, names=[], altitude=t['col_alt'],
                             datum=t['col_datum'], source=t['col_dataset'], countries=t['col_countries'],
-                            notes=[] if t['col_source'] not in MODEL else
+                            notes=[] if t['col_source'] not in MODEL or MODEL_TRUTH else
                             [f'Beyond the lidar: on {MODEL_DATASET} (about 30 m), less precise.'])
     else:
         entry['island'] = True
@@ -443,6 +464,10 @@ def crosses(s, t, kc, pr):
 SKIP = set(filter(None, os.environ.get('SKIP', '').split(',')))     # countries another changeset checks
 checked = [s for s in summits if any(c.code in COUNTRIES for c in s.point.countries.all())
            and not any(c.code in SKIP for c in s.point.countries.all())]
+# BOX=S,N,W,E: only the summits inside it (French Guiana's are 'fr', and so are France's)
+BOX = [float(v) for v in os.environ['BOX'].split(',')] if os.environ.get('BOX') else None
+if BOX:
+    checked = [s for s in checked if BOX[0] <= s.point.location.y <= BOX[1] and BOX[2] <= s.point.location.x <= BOX[3]]
 # The override (the user, 2026-12-08: "All seem to be artifacts of the old run. Override."): on lidar ground the run's
 # heights, positions, key cols and parents win over the old (GEDTM30-era) ones, also over lists' and models'
 # prominences; the R flag and the PROTECTED surveys still stand, and hand-entered prominences go to review.
@@ -599,6 +624,17 @@ for s, t in pairs:
             if abs(dh) > 20:
                 f['altitude_review'] = 'W'
         points.append(f)
+    if not t['border'] and 'col' not in t and not s.island_high_point:
+        # the run's top of an island (no col: the sea): the database's high point of that island is another summit,
+        # relinked under this one; this one is made the island's (2026-12-15: Navarino, Paget, Beaver Hill)
+        psrc = s.prominence_source.name if s.prominence_source_id else None
+        if auto(psrc) or (OVERRIDE and psrc in OVERRIDABLE):
+            mv = next((f for f in reversed(points) if f.get('point') == p.pk), None)
+            islands.append(dict(summit_at=[mv['lat'], mv['lon']] if mv and 'lat' in mv else list(pos(s)),
+                                name=p.name))
+            promoted.add(s.pk)
+        else:
+            review['island top in the run, key col set by hand (left as it is)'].append(dict(summit=label(s), source=psrc))
     if t['border'] or 'col' not in t:
         continue
     kc = s.key_col.point if s.key_col else None
@@ -674,7 +710,9 @@ moved_off = {l['summit']: l['key_col'].get('point') for l in relinks}
 for w in swaps:
     s, t, pr, col = w['s'], w['t'], w['pr'], w['col']
     holder = col.key_for.pk
-    if holder not in moved_off or moved_off[holder] == col.point_id:
+    if holder in promoted:          # made its island's high point: the sea is its key col, this one is free
+        pass
+    elif holder not in moved_off or moved_off[holder] == col.point_id:
         review['the 1 m key col is another summit\'s'].append(dict(w['what'], other=label(col.key_for)))
         continue
     if src(col.point) not in PROTECTED | NATIVE and col.point_id not in fixed_h:
@@ -789,6 +827,8 @@ def P(n):
     if n[0] == 'new':
         return by_pos[new_key[n[1]]]['p']
     s = by_pk[n[1]]
+    if s.pk in promoted:
+        return H(n)
     if s.pk in link_colh:
         return H(n) - link_colh[s.pk]
     if s.key_col_id is None:
@@ -804,6 +844,8 @@ def ref(par):
 def parent_of(n):
     if n[0] == 'new':
         return ref(new[new_key[n[1]]]['parent'])
+    if n[1] in promoted:
+        return None
     l = link_of.get(n[1])
     if l is None or ('parent' not in l and 'parent_at' not in l):      # a link that keeps the parent
         s = by_pk[n[1]]
@@ -992,7 +1034,8 @@ for l in relinks:
         review['relink naming the summit its own parent (parent left as it is)'].append(dict(summit=l['summit_name'] or l['summit']))
         print(f"  ! {l['summit_name'] or l['summit']} (#{l['summit']}) given itself as its parent: parent left as it is")
         l.pop('parent')
-json.dump(dict(meta, relinks=relinks), open(os.path.join(D, 'changeset-relinks.json'), 'w'), indent=1, ensure_ascii=False)
+json.dump(dict(meta, islands=islands, relinks=relinks), open(os.path.join(D, 'changeset-relinks.json'), 'w'), indent=1, ensure_ascii=False)
+print(f'  {len(islands)} summits made their island\'s high point')
 json.dump(dict(meta, merges=merge_ops), open(os.path.join(D, 'changeset-merges.json'), 'w'), indent=1, ensure_ascii=False)
 json.dump(review, open(os.path.join(D, 'review.json'), 'w'), indent=1, ensure_ascii=False)
 print(f'{len(checked)} summits in {",".join(COUNTRIES)}; {len(points)} points re-measured; {len(relinks)} relinks; '

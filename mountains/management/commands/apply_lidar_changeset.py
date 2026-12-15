@@ -838,6 +838,13 @@ class Command(BaseCommand):
             return
         summit.island_high_point = True
         summit.key_col = summit.prominence_parent = summit.prominence_source = None
+        ip = summit.isolation_parent
+        if ip is not None and ip.point.height <= summit.point.height:
+            # its new height put it above its isolation parent (Picacho Diente de Navarino, 2026-12-15): that isolation
+            # is no longer one; the isolation run measures it again
+            self.stdout.write(f'  ~ {summit.point}: isolation parent {ip.point} no longer higher, let go of')
+            summit.isolation_parent = summit.isolation_name = summit.nearest_higher_point = None
+            summit.isolation_source = None
         try:
             summit.full_clean()
         except ValidationError as e:

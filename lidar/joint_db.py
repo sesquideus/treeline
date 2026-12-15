@@ -34,6 +34,9 @@ os.makedirs(D, exist_ok=True)
 COUNTRIES = os.environ.get('COUNTRIES', 'sk,cz,at').split(',')
 P_NEW = float(os.environ.get('P_NEW', 30))
 SAME, FAR, SAME_H = 30, 600, 3
+# m a model's summit may stand above the run's top: 15 for a bare-earth model against lidar; a surface model's
+# (Copernicus GLO-30) stands on the forest canopy, tens of metres above a bare-earth run (GEDTM30): 45 there
+MODEL_BELOW = float(os.environ.get('MODEL_BELOW', 15))
 COUNTRY_OF = {'DMR 5.0 (SK)': 'sk', 'DMR 5G (CZ)': 'cz', 'ALS-DGM (AT)': 'at', 'NMT EVRF2007 (PL)': 'pl',
               'NMT KRON86 (PL)': 'pl', 'FABDEM': 'fabdem', 'GEDTM30': 'fabdem'}   # 'fabdem': the 1″ model
 
@@ -73,6 +76,10 @@ by_pos = {tuple(t['top']): t for t in tops}
 summits = list(Summit.objects.filter(point__countries__code__in=COUNTRIES).distinct().with_prominence()
                .select_related('point__source', 'key_col__point', 'prominence_parent__point')
                .prefetch_related('point__countries'))
+# BOX=S,N,W,E: only the summits inside it (French Guiana's are 'fr', and so are France's)
+BOX = [float(v) for v in os.environ['BOX'].split(',')] if os.environ.get('BOX') else None
+if BOX:
+    summits = [s for s in summits if BOX[0] <= s.point.location.y <= BOX[1] and BOX[2] <= s.point.location.x <= BOX[3]]
 everyone = list(Summit.objects.select_related('point'))
 pos = lambda s: (s.point.location.y, s.point.location.x)
 db_near = Near(everyone, pos)
@@ -119,7 +126,7 @@ def candidates(s):
     - from the lidar: within 30 m, or within 600 m at its height (3 m);
     - from a model: within 1 km, at most 15 m lower than the model and at most 150 m higher (the model cuts
       sharp summits down and misplaces them by a few cells; the bump beside a top that has the model's height is
-      the wrong one), best the highest at a like prominence;
+      the wrong one; MODEL_BELOW sets the 15), best the highest at a like prominence;
     - from a list: within 30 m, within 600 m at its height (3 m; 30 m where the run is on the model), or, at P >= 100
       and a like prominence (within a factor of 2), within 600 m whatever its height or within 1.5 km (2.5 km on the
       model) at its height (a list's point on the lower of twin tops).
@@ -135,7 +142,7 @@ def candidates(s):
             if d <= SAME or abs(dh) <= SAME_H and d <= FAR:
                 out.append((d / FAR + abs(dh) / SAME_H + lp, i))
         elif k == 'model':
-            if d <= 1000 and -15 <= dh <= 150:
+            if d <= 1000 and -MODEL_BELOW <= dh <= 150:
                 out.append((d / FAR + lp + max(0, -dh) / 5 + max(0, dh) / 150, i))
         else:
             tol = 30 if is_model(t) else SAME_H

@@ -124,29 +124,44 @@ def load_peaks(path):
     return [dict(p, source=p.get('source', 'Wikidata')) for p in items if p.get('elev') is not None]
 
 
-def combine(primary, secondary, within_km=0.3, agree=20.0, confirmed_below=None):
+def combine(primary, secondary, within_km=0.3, agree=20.0, confirmed_below=None, same_name_km=10.0):
     """
     The primary summits (OSM's), each cross-checked against the secondary (Wikidata's) within
     `within_km`: where the two agree within `agree` m, the primary's guard below the stated height
     widens to `confirmed_below` (two sources against the model); the secondary summits with no
-    primary near them join as summits of their own. Returns the list, the primary first.
+    primary near them join as summits of their own. A secondary with a primary of its name and
+    height (within 1 m) within `same_name_km` is that summit placed elsewhere, not another one
+    (2026-12-15: Mount Paget burned twice, 2.3 km apart, made a tie and the wrong island top), and
+    is dropped. Returns the list, the primary first.
     """
     CELL = 0.05
     grid = {}
     for p in primary:
         grid.setdefault((math.floor(p['lat'] / CELL), math.floor(p['lon'] / CELL)), []).append(p)
-    extra = []
+    reach = int(same_name_km / (111.32 * CELL * 0.1)) + 1      # cells, enough to 84° of latitude
+    extra, dropped = [], 0
     for q in secondary:
         ci, cj = math.floor(q['lat'] / CELL), math.floor(q['lon'] / CELL)
         near = [p for di in (-1, 0, 1) for dj in (-1, 0, 1) for p in grid.get((ci + di, cj + dj), ())
                 if km((p['lat'], p['lon']), (q['lat'], q['lon'])) <= within_km]
         if not near:
+            name = (q.get('label') or '').casefold()
+            ri = int(same_name_km / (111.32 * CELL)) + 1
+            rj = min(reach, int(same_name_km / (111.32 * CELL * max(math.cos(math.radians(q['lat'])), 0.1))) + 1)
+            if name and any((p.get('label') or '').casefold() == name and abs(p['elev'] - q['elev']) <= 1
+                            and km((p['lat'], p['lon']), (q['lat'], q['lon'])) <= same_name_km
+                            for di in range(-ri, ri + 1) for dj in range(-rj, rj + 1)
+                            for p in grid.get((ci + di, cj + dj), ())):
+                dropped += 1
+                continue
             extra.append(q)
             continue
         for p in near:
             p.setdefault('checked', []).append(dict(qid=q['qid'], elev=q['elev']))
             if confirmed_below and abs(p['elev'] - q['elev']) <= agree:
                 p['below'] = max(p.get('below', 0), confirmed_below)
+    if dropped:
+        print(f'{dropped} secondary summits dropped: a primary of the same name and height within {same_name_km:g} km')
     return primary + extra
 
 
