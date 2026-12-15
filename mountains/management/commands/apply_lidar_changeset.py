@@ -154,6 +154,16 @@ class Command(BaseCommand):
                                        english_name=c['english_name'])
                 self.stdout.write(f'  + country {c["code"]} {c["english_name"]}')
         for lang in ref.get('languages', []):
+            lang = dict(lang)
+            # `replace`: a row known to be wrong (Tibetan as "Chöke", country 'uk', 2026-12-15) takes these values
+            if lang.pop('replace', False):
+                row = Language.objects.filter(english_name=lang['english_name']).first()
+                if row is not None and any(getattr(row, k) != v for k, v in lang.items()):
+                    for k, v in lang.items():
+                        setattr(row, k, v)
+                    row.save()
+                    self.stdout.write(f'  ~ language {lang["english_name"]}: {lang["iso639_1"]} {lang["name"]}')
+                    continue
             if not Language.objects.filter(iso639_1=lang['iso639_1']).exists():
                 # The same language under a code cut to two letters (the field held two until core 0007:
                 # Kashubian was 'cb'): it takes its real code.

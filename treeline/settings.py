@@ -112,7 +112,7 @@ WSGI_APPLICATION = 'treeline.wsgi.application'
 DATABASES = {
     'default': {
         "ENGINE": "django.contrib.gis.db.backends.postgis",
-        'NAME': 'treeline',
+        'NAME': config('DB_NAME', default='treeline'),
         'USER': config('DB_USER'),
         'PASSWORD': config('DB_PASSWORD'),
         'HOST': 'localhost',

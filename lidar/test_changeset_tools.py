@@ -424,7 +424,7 @@ class ChangesetMain(unittest.TestCase):
 
     def test_script_of(self):
         self.assertIs(cc.script_of('el'), cc.GREEK)
-        self.assertIs(cc.script_of('gr'), cc.GREEK)               # TreeLine's code for Greek
+        self.assertIs(cc.script_of('gr'), cc.GREEK)               # TreeLine's code for Greek until 2026-12-15
         self.assertIs(cc.script_of('sr'), cc.CYRILLIC)
         self.assertIs(cc.script_of('it'), cc.LATIN)
         self.assertEqual(cc.local_form('Όλυμπος', cc.GREEK), 'Όλυμπος')

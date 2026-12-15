@@ -4,6 +4,13 @@ extract (`osm_peaks.py` output, kind 'saddle'), as a changeset for `apply_lidar_
 
     COUNTRY=ua PEAKS=osm-peaks.json OUT=col-names.json [RADIUS=250] [AGREE=20] [KIND=summit] \
         uv run python manage.py shell < lidar/osm_col_names.py
+    COUNTRY=all PEAKS=... OUT=... NAME_ONLY=1 uv run python manage.py shell < lidar/osm_col_names.py
+
+COUNTRY=all: every unnamed key col in the database, each named in the language of its own country (`Language.country_code`,
+or the `name:xx` the plain name repeats). NAME_ONLY=1 (2026-12-15, after every run left its new cols unnamed: 1298 of
+413551 key cols had a name): the name alone, the height stays the terrain's (inside the lidar the lidar decides). A saddle
+with a height names the col only if the two agree within MATCH_DH metres (30); one without, only within NO_ELE_RADIUS (100);
+the rest go to OUT's -review.json.
 
 KIND=summit does the same for the database's unnamed summits (the FABDEM world import left many)
 from the named OSM peaks, RADIUS 150 by default; a name another point already holds is not taken
@@ -24,12 +31,91 @@ import os
 from mountains.models import Col, NamedPoint, Summit
 
 COUNTRY = os.environ['COUNTRY'].lower()
+ALL = COUNTRY == 'all'
+NAME_ONLY = bool(os.environ.get('NAME_ONLY'))
+MATCH_DH = float(os.environ.get('MATCH_DH', 30))
+NO_ELE_RADIUS = float(os.environ.get('NO_ELE_RADIUS', 100))
 PEAKS = os.environ['PEAKS']
 OUT = os.environ['OUT']
 KIND = os.environ.get('KIND', 'col')
 RADIUS = float(os.environ.get('RADIUS', 250 if KIND == 'col' else 150))
 AGREE = float(os.environ.get('AGREE', 20))
 LANG = {'ua': 'uk'}.get(COUNTRY, COUNTRY)
+from core.models import Language  # noqa: E402
+# each country's main language for its names (Language.country_code lists regional ones too, Friulian before Italian)
+COUNTRY_LANG = dict(
+    ad='ca', ae='ar', af='ps', al='sq', am='hy', ao='pt', ar='es', at='de', au='en', az='az', ba='bs', bd='bn', be='nl',
+    bf='fr', bg='bg', bi='fr', bo='es', br='pt', bt='dz', bw='en', by='be', bz='en', ca='en', cd='fr', cf='fr', cg='fr',
+    ch='de', ci='fr', cl='es', cm='fr', cn='zh', co='es', cr='es', cu='es', cv='pt', cy='el', cz='cs', de='de', dj='fr',
+    dk='da', dm='en', do='es', dz='ar', ec='es', ee='et', eg='ar', er='ti', es='es', et='am', fi='fi', fj='en', fk='en',
+    fm='en', fo='fo', fr='fr', ga='fr', gb='en', gd='en', ge='ka', gg='en', gh='en', gi='en', gl='kl', gn='fr', gq='es',
+    gr='el', gs='en', gt='es', gy='en', hk='zh', hn='es', hr='hr', ht='fr', hu='hu', id='id', ie='en', il='he', im='en',
+    in_='hi', iq='ar', ir='fa', is_='is', it='it', je='en', jm='en', jo='ar', jp='ja', ke='sw', kg='ky', kh='km', km='fr',
+    kn='en', kp='ko', kr='ko', kz='kk', la='lo', lb='ar', lc='en', li='de', lk='si', lr='en', ls='en', lt='lt', lu='lb',
+    lv='lv', ly='ar', ma='ar', mc='fr', md='ro', me='sr', mg='mg', mk='mk', ml='fr', mm='my', mn='mn', mp='en', ms='en',
+    mt='mt', mu='en', mw='en', mx='es', my='ms', mz='pt', na='en', nc='fr', ne='fr', ng='en', ni='es', nl='nl', no='no',
+    np='ne', nz='en', om='ar', pa='es', pe='es', pf='fr', pg='en', ph='tl', pk='ur', pl='pl', pr='es', pt='pt', py='es',
+    ro='ro', rs='sr', ru='ru', rw='rw', sa='ar', sb='en', sc='en', sd='ar', se='sv', sh='en', si='sl', sk='sk', sl='en',
+    sm='it', so='so', sr='nl', ss='en', st='pt', sv='es', sy='ar', td='fr', tf='fr', tg='fr', th='th', tj='tg', tl='pt',
+    tm='tk', tn='ar', to='en', tr='tr', tt='en', tw='zh', tz='sw', ua='uk', ug='en', us='en', uy='es', uz='uz', vc='en',
+    ve='es', vn='vi', vu='bi', ws='sm', xk='sq', ye='ar', za='en', zm='en', zw='en')
+COUNTRY_LANG['in'], COUNTRY_LANG['is'] = COUNTRY_LANG.pop('in_'), COUNTRY_LANG.pop('is_')
+KNOWN_LANG = set(Language.objects.values_list('iso639_1', flat=True))
+
+
+# the word a pass's name is built on, where the countries of a col speak several (Switzerland; the Alpine borders):
+# "Col de la Croix" on the Swiss side is French, not Switzerland's first language
+PASS_WORDS = dict(
+    fr=('col ', 'pas ', 'brèche', 'breche', 'fenêtre', 'fenetre', 'portette', 'collet', 'baisse', 'pas de', 'porte '),
+    it=('passo', 'forcella', 'forcola', 'bocchetta', 'colle ', 'colletto', 'sella ', 'valico', 'giogo', 'forca ', 'forc.'),
+    de=('joch', 'sattel', 'scharte', 'lücke', 'luecke', 'törl', 'toerl', 'furgg', 'furka', 'höhe', 'pass', 'eck', 'kreuz'),
+    rm=('fuorcla', 'pass da', 'cuolm'),
+    sl=('sedlo', 'preval', 'škrbina', 'vrata'), es=('collado', 'puerto', 'paso ', 'portillo', 'abra '),
+    ca=('coll ', 'collada', 'port de'), pl=('przełęcz',), sk=('sedlo', 'priehyb'), cs=('sedlo',))
+MULTI = dict(ch=('de', 'fr', 'it', 'rm'), it=('it', 'de', 'fr', 'sl'), be=('nl', 'fr', 'de'), es=('es', 'ca'),
+             ad=('ca', 'es', 'fr'))
+
+
+# OSM names that are no names: a generic word alone, "unnamed", or the European watershed's label on 49 saddles
+GENERIC = {'sattel', 'paso', 'passo', 'sella', 'col', 'collado', 'el collado', 'törl', 'sedlo', 'przełęcz', 'pass', 'joch',
+           'scharte', 'forcella', 'puerto', 'б/н', 'б/н.', 'безымянный', 'перевал', 'unnamed', 'no name', 'sin nombre', 's/n'}
+
+
+# OSM name:xx keys that are no language codes, or another language's: Ladin tagged as Ladino ('lad') or 'ldl'
+LANG_FIX = {'lad': 'lld', 'ldl': 'lld', 'gr': 'el'}
+NOT_LANG = {'alt', 'mht', 'en1', 'old', 'left', 'right', 'etymology', 'pronunciation'}
+
+
+def no_name(name):
+    n = name.casefold().strip()
+    return n in GENERIC or 'wasserscheide' in n or 'watershed' in n
+
+
+def lang_by_word(name, candidates):
+    n = name.casefold() + ' '
+    for lang in candidates:
+        if any(n.startswith(w) or f' {w}' in n or (not w.endswith(' ') and w in n) for w in PASS_WORDS.get(lang, ())):
+            return lang
+    return None
+
+
+def lang_of(saddle, point):
+    """The language of a saddle's plain name: the name:xx it repeats, else a pass word in one of its countries'
+    languages, else its col's country's (None if unknown)."""
+    for k, v in (saddle.get('other_names') or {}).items():
+        if v == saddle['name']:
+            return k
+    codes = [c.code.lower() for c in point.countries.all()]
+    cands = [l for c in codes for l in MULTI.get(c, (COUNTRY_LANG.get(c),)) if l in KNOWN_LANG]
+    if len(set(cands)) > 1:
+        lang = lang_by_word(saddle['name'], list(dict.fromkeys(cands)))
+        if lang:
+            return lang
+    for c in point.countries.all():
+        lang = COUNTRY_LANG.get(c.code.lower())
+        if lang in KNOWN_LANG:
+            return lang
+    return None
 
 
 def ele(v):
@@ -77,8 +163,10 @@ for s in saddles:
     grid.setdefault((math.floor(s['lat'] * 50), math.floor(s['lon'] * 50)), []).append(s)
 
 if KIND == 'col':
-    cols = list(Col.objects.filter(point__countries__code__iexact=COUNTRY, key_for__isnull=False, point__name__isnull=True)
-                .select_related('point', 'key_for__point'))
+    cols = Col.objects.filter(key_for__isnull=False, point__name__isnull=True)
+    if not ALL:
+        cols = cols.filter(point__countries__code__iexact=COUNTRY)
+    cols = list(cols.select_related('point', 'key_for__point').prefetch_related('point__countries'))
 else:
     cols = list(Summit.objects.filter(point__countries__code__iexact=COUNTRY, point__name__isnull=True)
                 .select_related('point', 'key_col__point', 'prominence_parent__point'))
@@ -94,12 +182,30 @@ for c in cols:
                     pairs.append((d, c, s))
 pairs.sort(key=lambda x: x[0])
 used_col, used_saddle = set(), set()
-col_names, points, notes, taken = [], [], 0, []
+col_names, points, notes, taken, review = [], [], 0, [], []
 for d, c, s in pairs:
     if c.pk in used_col or s['id'] in used_saddle:
         continue
     used_col.add(c.pk), used_saddle.add(s['id'])
     p = c.point
+    if NAME_ONLY:
+        h = ele(s.get('ele'))
+        why = (f'heights {h:g} and {p.altitude:.1f} m differ by more than {MATCH_DH:g} m' if h is not None and abs(h - p.altitude) > MATCH_DH
+               else f'no OSM height, {d:.0f} m away' if h is None and d > NO_ELE_RADIUS else None)
+        lang = lang_of(s, p)
+        if why is None and no_name(s['name']):
+            why = 'a generic word or a label, not a name'
+        if why is None and lang is None:
+            why = 'the language of its name is unknown'
+        if why:
+            review.append(dict(col=p.pk, at=[p.location.y, p.location.x], alt=p.altitude, summit=str(c.key_for.point),
+                               saddle=s['name'], saddle_at=[s['lat'], s['lon']], ele=s.get('ele'), m=round(d), why=why))
+            continue
+        other = {LANG_FIX.get(k, k): v for k, v in (s.get('other_names') or {}).items() if k not in NOT_LANG}
+        col_names.append(dict(point=p.pk, was=[p.location.y, p.location.x], summit=str(c.key_for.point), name=s['name'],
+                              lang=lang, names=[dict(lang=k, name=v) for k, v in sorted(other.items()) if v and v != s['name']],
+                              source='OpenStreetMap'))
+        continue
     summit = c.key_for if KIND == 'col' else c   # the summit whose prominence the height moves
     # the name in the country's language where OSM has it (Crimea's `name` is Russian, the Romanian
     # border's reads "Stogu / Стіг"), else `name`; the other `name:xx` tags as names of their own
@@ -144,9 +250,11 @@ for d, c, s in pairs:
                                                f'{abs(h - p.altitude):.1f} m apart. Kept the model\'s height.'])
         notes += 1
     points.append(fix)
+if review:
+    json.dump(review, open(OUT.replace('.json', '-review.json'), 'w'), ensure_ascii=False, indent=1)
 if taken:
     json.dump(taken, open(OUT.replace('.json', '-taken.json'), 'w'), ensure_ascii=False, indent=1)
 json.dump(dict(sources=dict(lidar='GEDTM30 v1.2 (OpenGeoHub, CC BY 4.0)', names='OpenStreetMap'),
                points=points, col_names=col_names), open(OUT, 'w'), ensure_ascii=False, indent=1)
 print(f'{len(cols)} unnamed key cols in {COUNTRY}, {len(saddles)} named OSM saddles: {len(col_names)} named, '
-      f'{sum(1 for f in points if f.get("altitude") is not None)} heights from OSM (O), {notes} warnings (W), {len(taken)} names already taken -> {OUT}')
+      f'{sum(1 for f in points if f.get("altitude") is not None)} heights from OSM (O), {notes} warnings (W), {len(taken)} names already taken, {len(review)} to review -> {OUT}')
