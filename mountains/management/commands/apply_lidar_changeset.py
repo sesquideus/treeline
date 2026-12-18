@@ -710,7 +710,8 @@ class Command(BaseCommand):
         # a line parent that was no summit: the summit is left with none, for the next line pass.
         derived = {('Summit', 'slope_parent'), ('Summit', 'horizon_parent'), ('Summit', 'horizon_parent_std'),
                    ('Summit', 'line_parent')}
-        for obj, allowed in ((s, {('Summit', 'isolation_parent'), ('SummitMapZoom', 'summit')} | derived),
+        for obj, allowed in ((s, {('Summit', 'isolation_parent'), ('SummitMapZoom', 'summit'), ('SummitRanking', 'summit')}
+                              | derived),
                              (point, {('PointName', 'point'), ('Note', 'point')})):
             for rel in obj._meta.related_objects:
                 if (rel.related_model.__name__, rel.field.name) in allowed or rel.related_model._meta.auto_created:

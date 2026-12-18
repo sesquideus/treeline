@@ -12,6 +12,9 @@ class Country(AdminModel):
     name = models.CharField(max_length=30)
     full_name = models.CharField(max_length=255, unique=True)
     english_name = models.CharField(max_length=255, unique=True)
+    # Where it is, for grouping (the list filters): Natural Earth's continent and UN subregion
+    continent = models.CharField(max_length=32, blank=True, default='')
+    region = models.CharField(max_length=64, blank=True, default='')
 
     def __str__(self):
         return f"{self.code} - {self.name}"

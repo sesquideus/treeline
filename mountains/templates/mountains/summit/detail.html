@@ -16,6 +16,7 @@
 {% block page_title %}
     <span class="mountain">{{ mountain.point.display_name }}</span> ({{ mountain.point.altitude }} m)
     {{ mountain.point|flags }}
+    {% if mountain.artificial %}<span class="artificial" title="Made by people: a spoil heap, a landfill, a mound">artificial</span>{% endif %}
     <a class="edit" href="{{ mountain.admin_change_url }}">&#x1F589;</a>
 {% endblock page_title %}
 

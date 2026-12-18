@@ -26,6 +26,51 @@ class CountryMultipleChoiceField(forms.ModelMultipleChoiceField):
         )
 
 
+class CountryPicker(forms.CheckboxSelectMultiple):
+    """
+    The country filter: the countries grouped by continent and region, each with its count (the
+    queryset's `n`, if annotated), folded away in a <details>; and, with JavaScript
+    (static/js/country-picker.js), a search box that adds a country, a region or a continent as a
+    removable chip. The checkboxes stay the form's values, so the query string is what it was
+    (`?countries=sk&countries=pl`) and the filter works without the script.
+    """
+    template_name = 'core/widgets/country_picker.html'
+
+    class Media:
+        js = ['js/country-picker.js']
+
+    def get_context(self, name, value, attrs):
+        context = super().get_context(name, value, attrs)
+        chosen = {str(v) for v in (value or [])}
+        tree = {}
+        for v, _ in self.choices:
+            c = getattr(v, 'instance', None)
+            if c is None:
+                continue
+            emblem = flag(c.code) or format_html('<span class="flag-missing">{}</span>', c.code.upper())
+            words = ' '.join(dict.fromkeys(fold(f'{c.name} {c.english_name} {c.code}').split()))
+            tree.setdefault(c.continent or 'Elsewhere', {}).setdefault(c.region or c.continent or 'Elsewhere', []).append(dict(
+                code=c.code, name=c.name, english=c.english_name if c.english_name != c.name else '',
+                flag=emblem, n=getattr(c, 'n', None), checked=c.code in chosen, search=words))
+        groups = []
+        for continent in sorted(tree):
+            regions = []
+            for region in sorted(tree[continent]):
+                options = sorted(tree[continent][region], key=lambda o: fold(o['name']))
+                regions.append(dict(name=region, options=options, chosen=sum(o['checked'] for o in options)))
+            groups.append(dict(name=continent, regions=regions, single=len(regions) == 1,
+                               chosen=sum(r['chosen'] for r in regions)))
+        context['groups'] = groups
+        context['chosen'] = len(chosen)
+        return context
+
+
+def fold(text):
+    """ Lower case without diacritics: what the country search compares (Österreich as osterreich). """
+    import unicodedata
+    return ''.join(ch for ch in unicodedata.normalize('NFD', text or '') if not unicodedata.combining(ch)).casefold()
+
+
 class PointWidget(forms.MultiWidget):
     """
     A latitude and a longitude input that fill both halves from one pasted coordinate pair.

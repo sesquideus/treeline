@@ -242,16 +242,15 @@ form.filter label {
     white-space: nowrap;
 }
 
-/* The countries take a whole row of their own — dozens of chips beside a text input would
-   push everything else off the line. Baseline alignment keeps the label level with the first
-   row of chips rather than centred against all of them. */
-form.filter li:has(#id_countries) {
+/* The countries take a whole row of their own. The label sits level with the field's text,
+   whatever the field holds. */
+form.filter li:has(.country-picker) {
     flex: 1 1 100%;
-    align-items: baseline;
+    align-items: flex-start;
 }
 
-form.filter #id_countries {
-    flex: 1;
+form.filter li:has(.country-picker) > label {
+    line-height: 2.1em;
 }
 
 form.filter .helptext {
@@ -332,55 +331,268 @@ form.filter input[type="text"] {
     width: 10em;
 }
 
-/* Country filter (FilterForm.countries). The id comes from the field name, so this
-   follows a rename of `countries` in mountains/forms/filter.py.
-   Chips are sized to their own content and wrapped, rather than laid on a fixed grid, so a
-   row holds as many short names as it can fit and the block stays two or three lines high. */
-#id_countries {
+/* Country filter (core.fields.CountryPicker, static/js/country-picker.js): one soft field holding
+   the chosen countries as pills and the search box after them, and below it every country by
+   continent and region, folded away. The field keeps its height and width with nothing chosen,
+   so the filters below never jump. Without the script only the folded list shows. */
+.country-picker {
+    flex: 1 1 0%;
+    width: 100%;
+    min-width: 0;
+    --picker-line: hsl(0, 0%, 84%);
+    --picker-soft: hsl(210, 45%, 95%);
+    --picker-soft-hover: hsl(210, 55%, 90%);
+    --picker-focus: hsla(210, 80%, 55%, 0.35);
+    --picker-muted: hsl(0, 0%, 50%);
+}
+
+.country-field {
+    position: relative;
+    box-sizing: border-box;
     display: flex;
     flex-wrap: wrap;
-    gap: 1px 0.4em;
-}
-
-#id_countries > div {
-    display: flex;
-}
-
-#id_countries label {
-    display: inline-flex;
     align-items: center;
     gap: 4px;
+    width: 40em;
+    max-width: 100%;
+    min-height: 2.1em;
     padding: 2px 4px;
-    border-radius: 3px;
+    border: 1px solid var(--picker-line);
+    border-radius: 8px;
+    background: white;
+    transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.country-field:focus-within {
+    border-color: hsl(210, 60%, 65%);
+    box-shadow: 0 0 0 3px var(--picker-focus);
+}
+
+.country-chips {
+    display: contents;
+}
+
+.country-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 1.6em;
+    padding: 0 4px 0 6px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--picker-soft);
+    color: inherit;
+    font: inherit;
+    font-size: 0.85em;
+    cursor: pointer;
+    transition: background 0.15s;
+}
+
+.country-chip:hover {
+    background: var(--picker-soft-hover);
+}
+
+.country-chip-x {
+    display: inline-grid;
+    place-items: center;
+    width: 1.15em;
+    height: 1.15em;
+    border-radius: 50%;
+    color: var(--picker-muted);
+    line-height: 1;
+}
+
+.country-chip:hover .country-chip-x {
+    background: white;
+    color: orangered;
+}
+
+form.filter .country-search {
+    flex: 1 1 10em;
+    min-width: 10em;
+    height: 1.6em;
+    padding: 0 4px;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    font: inherit;
+    -webkit-appearance: none;
+    appearance: none;
+}
+
+.country-suggestions {
+    display: block;
+    position: absolute;
+    z-index: 20;
+    top: calc(100% + 4px);
+    left: 0;
+    min-width: 18em;
+    max-width: 90vw;
+    margin: 0;
+    padding: 4px;
+    list-style: none;
+    background: white;
+    border: 1px solid var(--picker-line);
+    border-radius: 8px;
+    box-shadow: 0 6px 18px hsla(210, 30%, 20%, 0.12);
+}
+
+/* `form.filter ul` would show it even when hidden */
+form.filter .country-suggestions[hidden] {
+    display: none;
+}
+
+form.filter .country-suggestions li {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: 5px;
+    white-space: nowrap;
     cursor: pointer;
 }
 
-#id_countries .country-choice {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    min-width: 0;
+form.filter .country-suggestions li.active {
+    background: var(--picker-soft);
 }
 
-#id_countries .country-name {
+.country-group-name {
+    font-weight: 600;
+}
+
+.country-english, .country-count {
+    font-size: 0.85em;
+    color: var(--picker-muted);
+}
+
+.country-count {
+    font-variant-numeric: tabular-nums;
+    margin-left: auto;
+    padding-left: 0.8em;
+}
+
+.country-groups {
+    margin-top: 3px;
+}
+
+.country-groups summary {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 0.85em;
+    color: var(--picker-muted);
+    cursor: pointer;
+    list-style: none;
+}
+
+.country-groups summary::-webkit-details-marker {
+    display: none;
+}
+
+.country-groups summary::before {
+    content: '▸';
+    display: inline-block;
+    margin-right: 4px;
+    transition: transform 0.15s;
+}
+
+.country-groups[open] summary::before {
+    transform: rotate(90deg);
+}
+
+.country-groups summary:hover {
+    background: var(--picker-soft);
+    color: inherit;
+}
+
+.country-groups[open] {
+    margin-bottom: 0.4em;
+    padding: 4px 10px 10px;
+    border: 1px solid var(--picker-line);
+    border-radius: 8px;
+}
+
+.country-groups[open] summary {
+    margin-left: -6px;
+}
+
+.country-continent h4 {
+    margin: 0.7em 0 0.1em;
+    font-size: 1em;
+}
+
+.country-region h5 {
+    margin: 0.35em 0 0.1em;
+}
+
+.country-group-toggle {
+    padding: 0 4px;
+    margin-left: -4px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: inherit;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.country-region h5 .country-group-toggle {
+    font-weight: 500;
+    font-size: 0.85em;
+    color: var(--picker-muted);
+}
+
+.country-group-toggle:hover {
+    background: var(--picker-soft);
+    color: inherit;
+}
+
+.country-options {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(12em, 1fr));
+    gap: 1px 0.5em;
+}
+
+.country-options label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    cursor: pointer;
+    min-width: 0;
+    transition: background 0.1s;
+}
+
+.country-options label:hover {
+    background: var(--picker-soft);
+}
+
+.country-options label:has(input:checked) {
+    background: var(--picker-soft-hover);
+}
+
+.country-options input {
+    margin: 0;
+    accent-color: hsl(210, 60%, 50%);
+}
+
+.country-options .country-name {
     font-size: 0.85em;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
 }
 
-#id_countries label:hover {
-    background: hsla(0, 0%, 0%, 6%);
+.country-options .country-english {
+    display: none;
 }
 
-#id_countries img.flag {
-    height: 1.2em;
-}
-
-/* The label is a picture, so mark the checked one on the picture too */
-#id_countries input:checked + .country-choice img.flag {
-    outline: 2px solid hsl(210, 80%, 45%);
-    outline-offset: 1px;
+.country-picker img.flag {
+    height: 0.95em;
+    border-radius: 2px;
+    box-shadow: 0 0 0 1px hsla(0, 0%, 0%, 0.08);
 }
 
 .flag-missing {
@@ -968,3 +1180,7 @@ span.lineage-status {
 span.lineage-status.complete { color: #2e8b3a; }
 span.lineage-status.incomplete { color: #c62828; }
 span.lineage-order, span.lineage-root { font-size: 0.85em; color: #666; }
+
+span.artificial { font-size: 0.6em; vertical-align: middle; padding: 0.1em 0.5em; border-radius: 1em;
+                  background: #eee6d8; color: #6b5a3e; font-weight: normal; }
+td span.artificial { font-size: 0.9em; background: none; padding: 0; }

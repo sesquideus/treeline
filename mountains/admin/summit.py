@@ -66,7 +66,7 @@ class SummitAdmin(ModelAdmin):
         ('Prominence', {
             'fields': (
                 'key_col', 'prominence_parent',
-                'prominence_source', 'island_high_point'
+                'prominence_source', 'island_high_point', 'artificial'
             ),
         }),
         ('Slope parent', {
@@ -95,7 +95,7 @@ class SummitAdmin(ModelAdmin):
     list_filter = [ProminenceBandFilter,
                    ('point__countries', admin.RelatedOnlyFieldListFilter),
                    RangeAssignedFilter, RangeSystemFilter, RangeFilter,
-                   ('horizon_parent', admin.EmptyFieldListFilter)]
+                   ('horizon_parent', admin.EmptyFieldListFilter), 'artificial']
     list_select_related = ['point', 'key_col__point',
                            'prominence_parent__point', 'slope_parent__point', 'horizon_parent__point']
     readonly_fields = ['location_display']

@@ -303,6 +303,8 @@ class Summit(GeoModel):
     prominence_source = models.ForeignKey('Source', null=True, blank=True, on_delete=models.SET_NULL,
                                           related_name='prominence_data')
     island_high_point = models.BooleanField(default=False)
+    artificial = models.BooleanField(default=False, help_text=(
+        'Made by people: a spoil heap, a landfill, a mound. Measured like any top; marked so it can be told apart.'))
 
     isolation_parent = models.ForeignKey('Summit', null=True, blank=True, on_delete=models.SET_NULL,
                                          related_name='isolation_children',

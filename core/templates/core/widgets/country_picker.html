@@ -1,0 +1,33 @@
+{% spaceless %}
+<div class="country-picker" id="{{ widget.attrs.id }}">
+    <div class="country-picker-bar" hidden>
+        <div class="country-field">
+            <span class="country-chips"></span>
+            <input type="search" class="country-search" placeholder="Add a country or region…" autocomplete="off"
+                   aria-label="Find a country, region or continent" aria-autocomplete="list">
+            <ul class="country-suggestions" role="listbox" hidden></ul>
+        </div>
+    </div>
+    <details class="country-groups">
+        <summary>All countries by region{% if chosen %} · {{ chosen }} chosen{% endif %}</summary>
+        {% for continent in groups %}
+            <section class="country-continent" data-group="{{ continent.name }}">
+                <h4><button type="button" class="country-group-toggle" title="Choose or clear all of {{ continent.name }}">{{ continent.name }}</button></h4>
+                {% for region in continent.regions %}
+                    <div class="country-region" data-group="{{ region.name }}">
+                        {% if not continent.single %}<h5><button type="button" class="country-group-toggle" title="Choose or clear all of {{ region.name }}">{{ region.name }}</button></h5>{% endif %}
+                        <div class="country-options">
+                            {% for o in region.options %}
+                                <label title="{{ o.english|default:o.name }}" data-search="{{ o.search }}" data-code="{{ o.code }}">
+                                    <input type="checkbox" name="{{ widget.name }}" value="{{ o.code }}"{% if o.checked %} checked{% endif %}>
+                                    {{ o.flag }}<span class="country-name">{{ o.name }}</span>{% if o.english %}<span class="country-english">{{ o.english }}</span>{% endif %}{% if o.n is not None %}<span class="country-count">{{ o.n }}</span>{% endif %}
+                                </label>
+                            {% endfor %}
+                        </div>
+                    </div>
+                {% endfor %}
+            </section>
+        {% endfor %}
+    </details>
+</div>
+{% endspaceless %}
