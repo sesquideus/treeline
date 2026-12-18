@@ -582,7 +582,10 @@ def main():
               for j in range(max(cc - MARGIN, 0) // a.tile, (ee + MARGIN - 1) // a.tile + 1)}
         return f + '|hetero2 ' + _code() + ' ' + fill_code + ' ' + gap_model + ' ' + ' '.join(os.path.basename(names[k]) for k in sorted(ks) if k in names)
 
-    salt = joint.salt(1.0) + ' hetero'
+    # joint's reader code (`joint.salt`) as of run6 (2026-12-18), frozen like `fill_code`: `joint.correction`'s fix
+    # changes only the tiles at the edge of a source's height grid, and those (`--refill2`) are salted instead.
+    # Use `joint.salt(1.0)` again whenever the reader changes for every tile.
+    salt = 'v2 2b14475a549a3add 1.0' + ' hetero'
     gap_model = f'{catchments.MODEL} {LIFT} burn={a.burn}'
     lid = dict(rec=catchments._gather([], [])[0], block=None, W=W, H=H)
     if not a.model_only:
