@@ -57,6 +57,13 @@ ARC = 3600                  # cells per degree
 #: no data, to the flood: a cell at or below this (the sea, a hole, beyond the data). Ground below sea level is
 #: ground (polders, the Dead Sea at -430 m). This module's own grids keep the sea as 0 and convert on reading.
 NO_DATA = -1000.0
+# The sea: no ground, like no data, but final: nothing lies beyond it, so ground that reaches it is
+# settled there. Everything at or below NO_DATA is no ground; of that, at or below SEA is the sea,
+# the rest is unknown (a hole in the data, the window's edge): ground reaching that may yet go on.
+SEA = -2000.0
+# Another region's ground, in a region run on its own (catchments.join): no ground here, but the cells
+# beside it are left open, as a tile's edge is, until the join gives them their neighbours across.
+JOIN = -1500.0
 
 
 # ------------------------------------------------------------------ the grid
@@ -177,7 +184,7 @@ def flood_core(order, z, gid, edge, ptr, nbr, gw, gh):
     d_far = np.empty(n // 4 + 16, np.int64)
     nd = 0
     roots = np.empty(64, np.int64)
-    vias = np.empty(64, np.int64)            # per root, the first neighbour found in it
+    vias = np.empty(64, np.int64)            # per root, its highest neighbour of the cell
     for k in range(len(order)):
         v = order[k]
         if z[v] <= NO_DATA:
@@ -202,6 +209,8 @@ def flood_core(order, z, gid, edge, ptr, nbr, gw, gh):
                     for j in range(m):
                         if roots[j] == r:
                             dup = True
+                            if _above(z[u], gid[u], z[vias[j]], gid[vias[j]]):
+                                vias[j] = u          # the highest neighbour in each ground
                     if not dup:
                         roots[m] = r
                         vias[m] = u
@@ -216,6 +225,8 @@ def flood_core(order, z, gid, edge, ptr, nbr, gw, gh):
                 for j in range(m):
                     if roots[j] == r:
                         dup = True
+                        if _above(z[u], gid[u], z[vias[j]], gid[vias[j]]):
+                            vias[j] = u
                 if not dup:
                     if m == len(roots):
                         bigger = np.empty(2 * m, np.int64)
@@ -254,11 +265,13 @@ def flood_core(order, z, gid, edge, ptr, nbr, gw, gh):
                 bj = j
         best = roots[bj]
         # Up the ridge on the far side, as parents.flood_divide climbs, while the ground is in
-        # memory: on a grid, from the first neighbour found in the higher ground. (On a graph of
+        # memory: on a grid, from the highest neighbour in the higher ground. (On a graph of
         # trees there is no ground to climb; the walk climbs on the mosaic for those few.)
         far = -1
         if gw > 0:
             far = _climb_grid(z, gid, gw, gh, vias[bj])
+        else:
+            far = _climb_graph(z, gid, ptr, nbr, vias[bj])
         kept = 0
         newb = edge[v]
         for j in range(m):
@@ -351,6 +364,20 @@ def flood_core(order, z, gid, edge, ptr, nbr, gw, gh):
             op[m2] = newid[e_par[i]]
             m2 += 1
     return d_top[:nd], d_col[:nd], d_isle[:nd], d_far[:nd], out_cell, oc[:m2], op[:m2]
+
+
+@njit(cache=True)
+def _climb_graph(z, gid, ptr, nbr, p):
+    """Steepest ascent in the strict order over a graph (CSR `ptr`, `nbr`), to a vertex with no higher neighbour."""
+    while True:
+        best = p
+        for q in range(ptr[p], ptr[p + 1]):
+            u = nbr[q]
+            if z[u] > NO_DATA and _above(z[u], gid[u], z[best], gid[best]):
+                best = u
+        if best == p:
+            return p
+        p = best
 
 
 @njit(cache=True)

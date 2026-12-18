@@ -118,6 +118,24 @@ CATCHMENTS=lidar/P10.json OUT=DIR uv run python manage.py shell < lidar/catchmen
 uv run --group lidar python -m unittest lidar/test_catchments.py
 ```
 
+The one-graph way (2026-12-16), meant to replace matching lidar runs to model runs: `lidar/hetero.py` floods the
+lidar (1 m, EPSG:3035, P10) and GEDTM30 (1″, P100) as one graph per landmass. The lidar region is every 1″ model
+cell the lidar tiles with data hold whole; there a 1 m cell reads the lidar wherever it has ground, else the lowest
+lidar beside it in a cell the lidar covers whole (decided once, on 4 m samples, kept under `STORE/coverage`), else
+the model cell's height (lakes, gaps, foreign strips: tops there are flagged `gap`, model quality). So the regions
+meet only along the outline: JOIN round every cell not covered (the first design) kept billions of nodes open
+through the merges. The other region's cells are JOIN (-1500) in each frame, the ocean is SEA (-2000: final,
+settles what reaches it), unknown is NO_DATA. Each
+region runs in tiles through the store with its open edge kept (`run_store(..., keep=True)`), and
+`catchments.join` floods the two leftovers together across the pairs of touching cells. Exact for that graph
+(`lidar/test_join.py` against the one-piece flood). `hetero_chain.py` prints a summit's walk, `hetero_errors.py`
+the model's error measured against the lidar.
+
+```bash
+cd lidar && uv run --project .. --group lidar python hetero.py 42.8,55.3,2.9,24.7 -35,82,-18,191 OUT.json --jobs 20 --store DIR
+uv run --group lidar python -m unittest lidar/test_join.py lidar/test_hetero.py
+```
+
 `catchments.py world` is the same idea on the 1″ world model for whole continents: GEDTM30 v1.2
 (OpenGeoHub, CC BY 4.0, bare earth; `lidar/gedtm30.py`), with Copernicus GLO-30's water-body masks for
 the sea (`$TREELINE_DATA/copernicus/aux`, the only Copernicus layer kept). FABDEM (non-commercial) and

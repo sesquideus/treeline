@@ -10,7 +10,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from catchments import NO_DATA, despike, reference, run, walk, walk_line  # noqa: E402
+from catchments import NO_DATA, SEA, despike, reference, run, walk, walk_line  # noqa: E402
 
 
 def noise(h, w, seed, scale=100.0, quantum=None):
@@ -54,9 +54,9 @@ def border_flags(z, rec):
             p = stack.pop()
             r, c = divmod(p, W)
             if r in (0, H - 1) or c in (0, W - 1) or any(
-                    flat[rr * W + cc] <= NO_DATA for rr in (r - 1, r, r + 1) for cc in (c - 1, c, c + 1)
+                    SEA < flat[rr * W + cc] <= NO_DATA for rr in (r - 1, r, r + 1) for cc in (c - 1, c, c + 1)
                     if 0 <= rr < H and 0 <= cc < W):
-                hit = True                      # the window's edge, or a hole in the data
+                hit = True                      # the window's edge, or a hole in the data (the sea is not)
                 break
             for dy in (-1, 0, 1):
                 for dx in (-1, 0, 1):
@@ -168,6 +168,22 @@ class EngineTests(unittest.TestCase):
         for tile in (60, 15, 7):
             with self.subTest(tile=tile):
                 self.check(z, tile)
+
+    def test_the_sea_settles_what_reaches_it(self):
+        # an island in the sea: its ground reaching the shore is settled (the sea is final), unlike a hole
+        z = smooth_hills(60, 60, 21)
+        yy, xx = np.mgrid[0:60, 0:60]
+        z[(yy - 30) ** 2 + (xx - 30) ** 2 > 26 ** 2] = SEA
+        hole = z.copy()
+        hole[z <= SEA] = NO_DATA
+        for tile in (60, 15, 7):
+            with self.subTest(tile=tile):
+                rec, _, _ = self.check(z, tile)
+                self.assertFalse(rec['border'].any(), 'nothing reaches unknown ground')
+                self.assertTrue((rec['col'] < 0).any(), 'the island high point')
+                rec2, _, _ = self.check(hole, tile)
+                self.assertTrue(rec2['border'].any(), 'the same ground beside a hole is unsettled')
+                self.assertEqual(rec['top'].tolist(), rec2['top'].tolist())
 
     def test_a_ditch_beside_a_seam(self):
         # one cell of no data between two fields, along a tile's edge: no pass across it (it joined them at -1000)

@@ -62,7 +62,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from data import path  # noqa: E402
 import sources as _sources  # noqa: E402
-from catchments import (ARC, MODEL, NO_DATA, THRESHOLD, despike, heights, model_name, model_tile,  # noqa: E402
+from catchments import (ARC, MODEL, NO_DATA, SEA, THRESHOLD, despike, heights, model_name, model_tile,  # noqa: E402
                         run_store, walk, walk_line, walk_settled)
 
 CRS = 'EPSG:3035'
@@ -91,6 +91,8 @@ NAMES = {0: 'no data', 1: 'DMR 5.0 (SK)', 2: 'DMR 5G (CZ)', 3: 'NMT KRON86 (PL)'
 AT_TILE = 50000
 ALL_SOURCES = ('SK', 'CZ', 'PLE', 'PL', 'AT', 'DE') + INDEXED + ('FABDEM',)
 SOURCES = set(ALL_SOURCES)      # what the reader uses (set by main before the workers fork)
+#: the ocean as SEA (final: ground reaching it is settled) rather than no data; `hetero.py` sets it
+SEA_AS_SEA = False
 #: islands of data smaller than this (cells) are dropped: slivers at the edge of a source's data,
 #: which without FABDEM around them would each be a top of its own. A window is read this many
 #: cells wider all round to judge them, so every window decides each island alike.
@@ -284,24 +286,62 @@ def correction(st, source, x0, y0, res, h, w, step=500.0):
     """
     EGM2008 minus `source`'s height, over a window of the target grid (corner x0, y0 top-left,
     `res` m cells, h × w): sampled every `step` m and interpolated. NaN where PROJ has no grid.
+
+    Where the grid ends inside the window (a country's lidar reaching over its border, beyond its geoid
+    grid), one sample without a value must not blank the source's ground for `step` metres round it, as
+    it did until 2026-12-18 (Czech ground at the Austrian border, gone or not by the window's size):
+    there the window is sampled every `fine` m and each cell interpolated from its samples with a value,
+    so a cell gets none only when it lies more than `fine` m beyond the grid.
     """
-    ny, nx = max(2, int(math.ceil(h * res / step)) + 1), max(2, int(math.ceil(w * res / step)) + 1)
-    ys = y0 - np.linspace(0, h * res, ny)
-    xs = x0 + np.linspace(0, w * res, nx)
-    gx, gy = np.meshgrid(xs, ys)
-    lon, lat = st['to_ll'].transform(gx, gy)
+    fine = 25.0
     t = st['egm'][source]
-    _, _, hz = t.transform(lon.ravel(), lat.ravel(), np.zeros(lon.size))
-    hz = np.asarray(hz, dtype=np.float64).reshape(ny, nx)
-    hz[~np.isfinite(hz) | (np.abs(hz) > 200)] = np.nan
-    # bilinear onto the cell centres
+
+    def sample(step):
+        ny, nx = max(2, int(math.ceil(h * res / step)) + 1), max(2, int(math.ceil(w * res / step)) + 1)
+        ys = y0 - np.linspace(0, h * res, ny)
+        xs = x0 + np.linspace(0, w * res, nx)
+        gx, gy = np.meshgrid(xs, ys)
+        lon, lat = st['to_ll'].transform(gx, gy)
+        _, _, hz = t.transform(lon.ravel(), lat.ravel(), np.zeros(lon.size))
+        hz = np.asarray(hz, dtype=np.float64).reshape(ny, nx)
+        hz[~np.isfinite(hz) | (np.abs(hz) > 200)] = np.nan
+        return hz
+
+    hz = sample(step)
+    if np.isnan(hz).any() and step > fine and not np.isnan(hz).all():
+        hz = sample(fine)
+    ny, nx = hz.shape
+    # bilinear onto the cell centres, from the corners with a value
     fy = (np.arange(h) + 0.5) / h * (ny - 1)
     fx = (np.arange(w) + 0.5) / w * (nx - 1)
     iy, ix = np.minimum(fy.astype(int), ny - 2), np.minimum(fx.astype(int), nx - 2)
-    wy, wx = (fy - iy)[:, None], (fx - ix)[None, :]
-    a, b = hz[iy][:, ix], hz[iy][:, ix + 1]
-    c, d = hz[iy + 1][:, ix], hz[iy + 1][:, ix + 1]
-    return ((a * (1 - wx) + b * wx) * (1 - wy) + (c * (1 - wx) + d * wx) * wy).astype(np.float32)
+    wy, wx = (fy - iy)[:, None].astype(np.float32), (fx - ix)[None, :].astype(np.float32)
+    if not np.isnan(hz).any():
+        a, b = hz[iy][:, ix], hz[iy][:, ix + 1]
+        c, d = hz[iy + 1][:, ix], hz[iy + 1][:, ix + 1]
+        return ((a * (1 - wx) + b * wx) * (1 - wy) + (c * (1 - wx) + d * wx) * wy).astype(np.float32)
+    ok = np.isfinite(hz)
+    v = np.where(ok, hz, 0.0).astype(np.float32)
+    k = ok.astype(np.float32)
+    num = np.zeros((h, w), np.float32)
+    den = np.zeros((h, w), np.float32)
+    for dy, dx, wt in ((0, 0, (1 - wy) * (1 - wx)), (0, 1, (1 - wy) * wx), (1, 0, wy * (1 - wx)), (1, 1, wy * wx)):
+        num += v[iy + dy][:, ix + dx] * wt
+        den += k[iy + dy][:, ix + dx] * wt
+    with np.errstate(invalid='ignore', divide='ignore'):
+        out = num / den
+    # a corner with a value but no weight (the cell on a sample's line) still counts
+    any_ = np.zeros((h, w), np.bool_)
+    for dy in (0, 1):
+        for dx in (0, 1):
+            any_ |= ok[iy + dy][:, ix + dx]
+    bad = den <= 0
+    if (bad & any_).any():
+        near = np.where(ok[iy][:, ix], v[iy][:, ix], np.where(ok[iy][:, ix + 1], v[iy][:, ix + 1],
+                        np.where(ok[iy + 1][:, ix], v[iy + 1][:, ix], v[iy + 1][:, ix + 1])))
+        out[bad & any_] = near[bad & any_]
+    out[~any_] = np.nan
+    return out
 
 
 def _warp(src_ds, dst, dst_transform, resampling, nodata=None):
@@ -588,6 +628,7 @@ def reader(x0, y0, res):
         pl_rocks(z, src, kept, res)  # per tile: polish
         # the sea: the ocean's cells the lidar has low (tidal flats), and the model's
         low = np.isfinite(z) & ((z <= TIDE) | (src == 4))
+        sea = None
         if low.any():
             sea = low & ocean(st, bounds, tr, h, w)
             z[sea] = np.nan
@@ -597,6 +638,9 @@ def reader(x0, y0, res):
         z[np.isnan(z)] = NO_DATA
         z, n = despike(z)
         z = np.ascontiguousarray(z[1:-1, 1:-1])
+        if SEA_AS_SEA and sea is not None:      # for `hetero.py`: the sea final, not unknown
+            s_ = sea[m:-m, m:-m]
+            z[s_ & (z <= NO_DATA)] = SEA
         if not with_src:
             return z
         # which source each cell came from, 0 where the islands or the spike filter left none

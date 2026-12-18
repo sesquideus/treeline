@@ -48,7 +48,7 @@ from numba.typed import Dict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from data import path  # noqa: E402
-from tiled import NO_DATA, _above, _find  # noqa: E402
+from tiled import JOIN, NO_DATA, SEA, _above, _find  # noqa: E402
 
 THRESHOLD = 10.0
 
@@ -97,20 +97,23 @@ def despike(z, spike=SPIKE):
 # ------------------------------------------------------------------ one tile
 
 @njit(cache=True)
-def label_tile(z, w, h, r0, c0, W, H):
+def label_tile(z, w, h, r0, c0, W, H, jedge):
     """
     Each cell's top, by steepest ascent within the tile. `ptr`: -2 no data (z <= NO_DATA), the cell
-    itself for a top. Cells on the tile's edge (not the window's) are tops of their own.
+    itself for a top. Cells on the tile's edge (not the window's) are tops of their own, and so are
+    the cells beside another region's ground (`jedge`, one per cell, or one False for none).
     """
     n = w * h
     ptr = np.full(n, -2, np.int64)
     edge = np.zeros(n, np.bool_)
+    joined = len(jedge) == n
     for v in range(n):
         if z[v] <= NO_DATA:
             continue
         y = v // w
         x = v - y * w
-        if (y == 0 and r0 > 0) or (y == h - 1 and r0 + h < H) or (x == 0 and c0 > 0) or (x == w - 1 and c0 + w < W):
+        if ((y == 0 and r0 > 0) or (y == h - 1 and r0 + h < H) or (x == 0 and c0 > 0) or (x == w - 1 and c0 + w < W)
+                or (joined and jedge[v])):
             edge[v] = True
             ptr[v] = v
             continue
@@ -148,6 +151,27 @@ def label_tile(z, w, h, r0, c0, W, H):
         for i in range(sp):
             lab[stack[i]] = t
     return ptr, lab, edge
+
+
+@njit(cache=True)
+def _slot_insert(nb, lab, sz, sg, m, zq, gq, node, label):
+    """
+    A pass's higher neighbours kept highest first (in the strict order), so that the first one
+    met in a ground is that ground's highest neighbour of the pass: the walk across a col goes on
+    from the highest cell beside it on the far side, whatever order the neighbours are scanned in.
+    """
+    i = m
+    while i > 0 and _above(zq, gq, sz[i - 1], sg[i - 1]):
+        sz[i] = sz[i - 1]
+        sg[i] = sg[i - 1]
+        nb[i] = nb[i - 1]
+        lab[i] = lab[i - 1]
+        i -= 1
+    sz[i] = zq
+    sg[i] = gq
+    nb[i] = node
+    lab[i] = label
+    return m + 1
 
 
 PASS_SLOTS = 8      # pairs of catchments kept per node in `tile_passes`' table, the rest in a Dict
@@ -248,6 +272,8 @@ def tile_passes(z, ptr, lab, labg, node_of, nnodes, w, h, r0, c0, W):
     p_nb = np.full((k, 8), -1, np.int64)
     p_lab = np.full((k, 8), -1, np.int64)
     p_steep = np.full(k, -1, np.int64)
+    sz = np.empty(8, np.float32)
+    sg = np.empty(8, np.int64)
     for i in range(k):
         v = cells[i]
         y = v // w
@@ -256,14 +282,11 @@ def tile_passes(z, ptr, lab, labg, node_of, nnodes, w, h, r0, c0, W):
         p_gid[i] = gv
         if ptr[v] == v:
             p_own[i] = node_of[v]
-        j = -1
-        sb = -1
-        gsb = -1
+        m = 0
         for dy in range(-1, 2):
             for dx in range(-1, 2):
                 if dy == 0 and dx == 0:
                     continue
-                j += 1
                 yy = y + dy
                 xx = x + dx
                 if yy < 0 or yy >= h or xx < 0 or xx >= w:
@@ -272,20 +295,17 @@ def tile_passes(z, ptr, lab, labg, node_of, nnodes, w, h, r0, c0, W):
                 gq = (r0 + yy) * W + c0 + xx
                 if z[q] <= NO_DATA or not _above(z[q], gq, z[v], gv):
                     continue
-                p_nb[i, j] = node_of[lab[q]]
-                p_lab[i, j] = labg[q]
-                if sb < 0 or _above(z[q], gq, z[sb], gsb):
-                    sb = q
-                    gsb = gq
-                    p_steep[i] = p_lab[i, j]
+                m = _slot_insert(p_nb[i], p_lab[i], sz, sg, m, z[q], gq, node_of[lab[q]], labg[q])
+        if m > 0:
+            p_steep[i] = p_lab[i, 0]
     return cells, p_gid, p_own, p_nb, p_lab, p_steep
 
 
 # ------------------------------------------------------------------ the flood on a graph
 
 @njit(cache=True)
-def reduce_core(node_gid, node_z, node_open, node_bz, node_bg, order, p_gid, p_z, p_edge, p_own, p_nb, p_lab,
-                p_steep, thr, top_level):
+def reduce_core(node_gid, node_z, node_open, node_bz, node_bg, order, p_gid, p_z, p_edge, p_own, p_ptr, p_nb, p_lab,
+                p_steep, node_thr, top_level):
     """
     The flood of a graph of catchments, highest pass first (`order`). Returns the settled tops of
     prominence >= `thr` (top, key col, heights, the label across the col, whether their ground
@@ -318,8 +338,13 @@ def reduce_core(node_gid, node_z, node_open, node_bz, node_bg, order, p_gid, p_z
     w_key = np.empty(nn, np.int64)      # the weak forwarding: tops below the threshold whose ground
     w_val = np.empty(nn, np.int64)      # reached the edge of the data before their col
     nw = 0
-    roots = np.empty(9, np.int64)
-    vias = np.empty(9, np.int64)
+    # each pass's higher neighbours: p_nb[p_ptr[k]:p_ptr[k + 1]] (node, -1 none), highest first, labels in p_lab;
+    # 8 a pass on a grid, any number at a join of grids
+    nbw = 1
+    for k in range(len(p_ptr) - 1):
+        nbw = max(nbw, p_ptr[k + 1] - p_ptr[k])
+    roots = np.empty(nbw + 1, np.int64)
+    vias = np.empty(nbw + 1, np.int64)
     for k in order:
         m = 0
         own = p_own[k]
@@ -329,8 +354,8 @@ def reduce_core(node_gid, node_z, node_open, node_bz, node_bg, order, p_gid, p_z
             roots[0] = ownroot
             vias[0] = -1
             m = 1
-        for j in range(8):
-            a = p_nb[k, j]
+        for j in range(p_ptr[k], p_ptr[k + 1]):
+            a = p_nb[j]
             if a < 0:
                 continue
             r = _find(uf, a)
@@ -357,7 +382,7 @@ def reduce_core(node_gid, node_z, node_open, node_bz, node_bg, order, p_gid, p_z
                 r = roots[i]
                 if r != best and r != ownroot and copen[r]:
                     final = False
-        across = p_lab[k, vias[bj]]
+        across = p_lab[vias[bj] if vias[bj] >= 0 else p_ptr[k + 1] - 1]
         # which of the higher grounds the label across is read from: beyond the edge of the data,
         # a ground that reached it may yet turn out higher than `best`, or one with it
         ntouch = 0
@@ -386,7 +411,7 @@ def reduce_core(node_gid, node_z, node_open, node_bz, node_bg, order, p_gid, p_z
                     nf += 1
             elif final:
                 prom = node_z[t] - p_z[k]
-                if prom >= thr:
+                if prom >= node_thr[t]:
                     r_top[nr] = node_gid[t]
                     r_col[nr] = p_gid[k]
                     r_hz[nr] = node_z[t]
@@ -420,9 +445,9 @@ def reduce_core(node_gid, node_z, node_open, node_bz, node_bg, order, p_gid, p_z
         if uf[i] != i:
             continue
         t = rtop[i]
-        if copen[i] and not top_level:
+        if copen[i]:            # open at the top level only beside another region: until the join
             carried[t] = True
-        elif node_z[t] >= thr:                   # an island: its key col is the sea
+        elif node_z[t] >= node_thr[t]:           # an island: its key col is the sea
             r_top[nr] = node_gid[t]
             r_col[nr] = -1
             r_hz[nr] = node_z[t]
@@ -560,13 +585,14 @@ def keep_passes(order, own, nb, nnodes):
     """Of the passes, those that are the highest between some pair of distinct representatives."""
     seen = Dict.empty(key_type=types.int64, value_type=types.boolean)
     keep = np.zeros(len(own), np.bool_)
-    lst = np.empty(9, np.int64)
+    nbw = nb.shape[1]
+    lst = np.empty(nbw + 1, np.int64)
     for k in order:
         m = 0
         if own[k] >= 0:
             lst[0] = own[k]
             m = 1
-        for j in range(8):
+        for j in range(nbw):
             a = nb[k, j]
             if a < 0:
                 continue
@@ -600,14 +626,15 @@ def remap_keep(order, own, nb, rep, newidx, nnodes):
     """
     seen = Dict.empty(key_type=types.int64, value_type=types.boolean)
     keep = np.zeros(len(own), np.bool_)
-    lst = np.empty(9, np.int64)
+    nbw = nb.shape[1]
+    lst = np.empty(nbw + 1, np.int64)
     for k in order:
         m = 0
         o = own[k]
         if o >= 0 and rep[o] == o:
             lst[0] = newidx[o]
             m = 1
-        for j in range(8):
+        for j in range(nbw):
             a = nb[k, j]
             if a < 0 or rep[a] < 0:
                 continue
@@ -630,13 +657,13 @@ def remap_keep(order, own, nb, rep, newidx, nnodes):
                     keep[k] = True
     idx = np.flatnonzero(keep)
     k_own = np.full(len(idx), -1, np.int64)
-    k_nb = np.full((len(idx), 8), -1, np.int64)
+    k_nb = np.full((len(idx), nbw), -1, np.int64)
     for t in range(len(idx)):
         k = idx[t]
         o = own[k]
         if o >= 0 and rep[o] == o:
             k_own[t] = newidx[o]
-        for j in range(8):
+        for j in range(nbw):
             a = nb[k, j]
             if a >= 0 and rep[a] >= 0:
                 k_nb[t, j] = newidx[rep[a]]
@@ -661,19 +688,25 @@ def in_ring(gid, bounds, W, depth=2):
     return (r < r0 + depth) | (r >= r1 - depth) | (c < c0 + depth) | (c >= c1 - depth)
 
 
-def reduce_block(nodes, passes, ring, bounds, W, H, thr, top_level, persist, weak=None):
+def reduce_block(nodes, passes, ring, bounds, W, H, thr, top_level, persist, weak=None, join=None):
     """
     Flood a block's graph and hand up what is left. `nodes`: gid (sorted), z, and when its ground
-    first reaches the window's edge (bz, bg: a pass's height and gid).
+    first reaches the window's edge (bz, bg: a pass's height and gid); `thr` (per node, else `thr`).
     `passes`: gid, z, own and nb as node indices, lab, steep. `ring`: gid (sorted), z, rep
-    (node index or -1), lab, edge_node.
+    (node index or -1), lab, edge_node. `join`: the cells beside another region's ground (edge) and
+    within two of it (ring), sorted gids: open, and in the ring, at every level until `join`.
     """
-    node_open = is_edge(nodes['gid'], bounds, W, H)
-    p_edge = is_edge(passes['gid'], bounds, W, H)
+    if join is None:
+        join = dict(edge=np.empty(0, np.int64), ring=np.empty(0, np.int64))
+    node_open = is_edge(nodes['gid'], bounds, W, H) | np.isin(nodes['gid'], join['edge'])
+    p_edge = is_edge(passes['gid'], bounds, W, H) | np.isin(passes['gid'], join['edge'])
+    node_thr = nodes['thr'] if 'thr' in nodes else np.full(len(nodes['gid']), thr, np.float32)
     order = pass_order(passes['z'], passes['gid'])
     (r_top, r_col, r_hz, r_cz, r_far, r_bord, f_key, f_val, carried, up, uz, ug, w_key, w_val, r_cont) = reduce_core(
         nodes['gid'], nodes['z'], node_open, nodes['bz'], nodes['bg'], order, passes['gid'], passes['z'], p_edge,
-        passes['own'], passes['nb'], passes['lab'], passes['steep'], np.float32(thr), top_level)
+        passes['own'], np.arange(len(passes['gid']) + 1, dtype=np.int64) * passes['nb'].shape[1],
+        np.ascontiguousarray(passes['nb']).ravel(), np.ascontiguousarray(passes['lab']).ravel(), passes['steep'],
+        node_thr, top_level)
     srt = np.argsort(f_key)
     f_key, f_val = f_key[srt], f_val[srt]
     f_val = resolve_table(f_key, f_val)
@@ -685,7 +718,7 @@ def reduce_block(nodes, passes, ring, bounds, W, H, thr, top_level, persist, wea
     newidx = np.full(len(carried), -1, np.int64)
     newidx[kept] = np.arange(len(kept))
     az, ag = edge_times(carried, up, uz, ug, nodes['bz'], nodes['bg'])
-    out_nodes = dict(gid=nodes['gid'][kept], z=nodes['z'][kept], bz=az[kept], bg=ag[kept])
+    out_nodes = dict(gid=nodes['gid'][kept], z=nodes['z'][kept], bz=az[kept], bg=ag[kept], thr=node_thr[kept])
 
     def remap(a):
         if not len(rep):
@@ -700,11 +733,11 @@ def reduce_block(nodes, passes, ring, bounds, W, H, thr, top_level, persist, wea
     else:
         none = np.full(passes['own'].shape, -1, np.int64)
         keep = keep_passes(order, none, np.full(passes['nb'].shape, -1, np.int64), 1)
-        own, nb = np.full(int(keep.sum()), -1, np.int64), np.full((int(keep.sum()), 8), -1, np.int64)
+        own, nb = np.full(int(keep.sum()), -1, np.int64), np.full((int(keep.sum()), passes['nb'].shape[1]), -1, np.int64)
     out_passes = dict(gid=passes['gid'][keep], z=passes['z'][keep], own=own, nb=nb,
-                      lab=resolve(passes['lab'][keep].ravel(), f_key, f_val).reshape(-1, 8),
+                      lab=resolve(passes['lab'][keep].ravel(), f_key, f_val).reshape(-1, passes['lab'].shape[1]),
                       steep=resolve(passes['steep'][keep], f_key, f_val))
-    sel = in_ring(ring['gid'], bounds, W)
+    sel = in_ring(ring['gid'], bounds, W) | np.isin(ring['gid'], join['ring'])
     out_ring = dict(gid=ring['gid'][sel], z=ring['z'][sel], rep=remap(ring['rep'][sel]),
                     lab=resolve(ring['lab'][sel], f_key, f_val), edge_node=is_edge(ring['gid'][sel], bounds, W, H))
     records = dict(top=r_top, col=r_col, hz=r_hz, cz=r_cz, far=resolve(r_far, f_key, f_val), border=r_bord,
@@ -713,7 +746,8 @@ def reduce_block(nodes, passes, ring, bounds, W, H, thr, top_level, persist, wea
     # so that a walk can tell where it went through ground the data does not settle
     fwd = dict(key=f_key, val=f_val) if persist else dict(key=f_key[:0], val=f_val[:0])
     fwd.update(wkey=w_key, wval=w_val)
-    return dict(nodes=out_nodes, passes=out_passes, ring=out_ring, records=records, fwd=fwd, bounds=bounds)
+    return dict(nodes=out_nodes, passes=out_passes, ring=out_ring, records=records, fwd=fwd, bounds=bounds,
+                join=join)
 
 
 @njit(cache=True)
@@ -819,11 +853,18 @@ def tile_nodes(zf, ptr, lab, near, has_hole, w, h, r0, c0, W, H):
 
 
 @njit(cache=True)
-def ring_cells(zf, lab, labg, node_of, edge, w, h, r0, c0, W):
-    """ The tile's ring (`in_ring`: two cells deep along its edge), in raster order: gid, z, rep, lab, edge_node. """
+def ring_cells(zf, lab, labg, node_of, edge, w, h, r0, c0, W, jring):
+    """
+    The tile's ring (`in_ring`: two cells deep along its edge), and the cells within two of another
+    region's ground (`jring`, one per cell, or one False for none), in raster order: gid, z, rep,
+    lab, edge_node (on the tile's edge: `edge` holds the join edges too, which `jedge` tells apart).
+    """
+    joined = len(jring) == w * h
     cnt = 0
     for y in range(h):
-        cnt += w if (y < 2 or y >= h - 2) else min(4, w)
+        for x in range(w):
+            if y < 2 or y >= h - 2 or x < 2 or x >= w - 2 or (joined and jring[y * w + x]):
+                cnt += 1
     gid = np.empty(cnt, np.int64)
     z = np.empty(cnt, np.float32)
     rep = np.empty(cnt, np.int64)
@@ -832,7 +873,7 @@ def ring_cells(zf, lab, labg, node_of, edge, w, h, r0, c0, W):
     k = 0
     for y in range(h):
         for x in range(w):
-            if not (y < 2 or y >= h - 2 or x < 2 or x >= w - 2):
+            if not (y < 2 or y >= h - 2 or x < 2 or x >= w - 2 or (joined and jring[y * w + x])):
                 continue
             v = y * w + x
             gid[k] = (r0 + y) * W + c0 + x
@@ -844,7 +885,21 @@ def ring_cells(zf, lab, labg, node_of, edge, w, h, r0, c0, W):
     return gid[:k], z[:k], rep[:k], lb[:k], en[:k]
 
 
-def flood_tile(zp, bounds, W, H, thr, top_level=False):
+def near_mask(mask, t, l, h, w, depth):
+    """ The tile's cells (h × w; `mask` is the padded window, offset t, l) within `depth` cells of `mask`. """
+    pad = np.zeros((h + 2 * depth, w + 2 * depth), np.bool_)
+    y0, x0 = depth - t, depth - l
+    ys0, xs0 = max(0, -y0), max(0, -x0)
+    ys1, xs1 = min(mask.shape[0], pad.shape[0] - y0), min(mask.shape[1], pad.shape[1] - x0)
+    pad[y0 + ys0:y0 + ys1, x0 + xs0:x0 + xs1] = mask[ys0:ys1, xs0:xs1]
+    out = np.zeros((h, w), np.bool_)
+    for dy in range(2 * depth + 1):
+        for dx in range(2 * depth + 1):
+            out |= pad[dy:dy + h, dx:dx + w]
+    return out
+
+
+def flood_tile(zp, bounds, W, H, thr, top_level=False, join_pad=None):
     """
     One tile from its heights (2-D, float32, z <= NO_DATA no data), with a ring of one cell around it
     where the window has one: the edge of the data — the window's, or a hole — is known per cell.
@@ -853,9 +908,23 @@ def flood_tile(zp, bounds, W, H, thr, top_level=False):
     h, w = r1 - r0, c1 - c0
     t, l = int(r0 > 0), int(c0 > 0)
     zf = np.ascontiguousarray(zp[t:t + h, l:l + w], dtype=np.float32).ravel()
-    ptr, lab, edge = label_tile(zf, w, h, r0, c0, W, H)
-    # next to no data: beyond it the key col may lie as well
-    holes = zp <= NO_DATA
+    # beside another region's ground (JOIN): open edges until the join, kept with two cells' ring.
+    # `join_pad` (jz, tj, lj): the JOIN cells read two cells round the tile (`read_tile`); else this ring's.
+    jz = zp == JOIN
+    jm, tj, lj = join_pad if join_pad is not None else ((jz, t, l) if jz.any() else (None, 0, 0))
+    jedge = jring = np.zeros(1, np.bool_)
+    jedge_gid = jring_gid = np.empty(0, np.int64)
+    if jm is not None:
+        jedge, jring = (near_mask(jm, tj, lj, h, w, d) & (zf > NO_DATA).reshape(h, w) for d in (1, 2))
+        rr, cc = np.nonzero(jedge)
+        jedge_gid = np.sort((r0 + rr) * W + c0 + cc)
+        rr, cc = np.nonzero(jring)
+        jring_gid = np.sort((r0 + rr) * W + c0 + cc)
+        jedge, jring = jedge.ravel(), jring.ravel()
+    ptr, lab, edge = label_tile(zf, w, h, r0, c0, W, H, jedge)
+    # next to unknown ground (a hole in the data, not the sea, not another region): beyond it the key
+    # col may lie as well
+    holes = (zp <= NO_DATA) & (zp > SEA) & ~jz
     has_hole = bool(holes.any())
     near = np.zeros(1, np.bool_)
     if has_hole:
@@ -873,10 +942,11 @@ def flood_tile(zp, bounds, W, H, thr, top_level=False):
     cells, p_gid, p_own, p_nb, p_lab, p_steep = tile_passes(zf, ptr, lab, labg, node_of, max(len(tops), 1), w, h,
                                                             r0, c0, W)
     passes = dict(gid=p_gid, z=zf[cells], own=p_own, nb=p_nb, lab=p_lab, steep=p_steep)
-    rg, rz, rrep, rlab, ren = ring_cells(zf, lab, labg, node_of, edge, w, h, r0, c0, W)
-    ring = dict(gid=rg, z=rz, rep=rrep, lab=rlab, edge_node=ren)
+    rg, rz, rrep, rlab, ren = ring_cells(zf, lab, labg, node_of, edge, w, h, r0, c0, W, jring)
+    ring = dict(gid=rg, z=rz, rep=rrep, lab=rlab, edge_node=ren & ~np.isin(rg, jedge_gid))
     del ptr, lab, labg, node_of
-    out = reduce_block(nodes, passes, ring, bounds, W, H, thr, top_level, persist=False, weak=(wk, wv))
+    out = reduce_block(nodes, passes, ring, bounds, W, H, thr, top_level, persist=False, weak=(wk, wv),
+                       join=dict(edge=jedge_gid, ring=jring_gid))
     ne = int(edge.sum())
     out['stats'] = dict(cells=int(len(zf)), tops=int(len(tops) - ne), edge_nodes=ne, passes=int(len(cells)))
     return out
@@ -893,6 +963,8 @@ def seam_passes(cells, W, H, rg, rz, rrep, rlab):
     p_nb = np.full((k, 8), -1, np.int64)
     p_lab = np.full((k, 8), -1, np.int64)
     p_steep = np.full(k, -1, np.int64)
+    sz = np.empty(8, np.float32)
+    sg = np.empty(8, np.int64)
     for i in range(k):
         v = cells[i]
         iv = np.searchsorted(rg, v)
@@ -903,13 +975,11 @@ def seam_passes(cells, W, H, rg, rz, rrep, rlab):
             continue
         r = v // W
         c = v - r * W
-        j = -1
-        sb = -1
+        m = 0
         for dy in range(-1, 2):
             for dx in range(-1, 2):
                 if dy == 0 and dx == 0:
                     continue
-                j += 1
                 rr = r + dy
                 cc = c + dx
                 if rr < 0 or rr >= H or cc < 0 or cc >= W:
@@ -920,19 +990,30 @@ def seam_passes(cells, W, H, rg, rz, rrep, rlab):
                     continue
                 if rz[iq] <= NO_DATA or not _above(rz[iq], q, zv, v):
                     continue
-                p_nb[i, j] = rrep[iq]
-                p_lab[i, j] = rlab[iq]
-                if sb < 0 or _above(rz[iq], q, rz[sb], rg[sb]):
-                    sb = iq
-                    p_steep[i] = rlab[iq]
+                m = _slot_insert(p_nb[i], p_lab[i], sz, sg, m, rz[iq], q, rrep[iq], rlab[iq])
+        if m > 0:
+            p_steep[i] = p_lab[i, 0]
     return p_z, p_own, p_nb, p_lab, p_steep
+
+
+def widen(a, nbw):
+    """ A pass table (k × its width) padded with -1 to `nbw` columns. """
+    if a.shape[1] == nbw:
+        return a
+    out = np.full((a.shape[0], nbw), -1, a.dtype)
+    out[:, :a.shape[1]] = a
+    return out
 
 
 def merge(children, bounds, W, H, thr, top_level):
     """Stitch up to four blocks' leftovers into one block and flood its graph."""
     gids = np.concatenate([c['nodes']['gid'] for c in children])
     srt = np.argsort(gids)
-    nodes = {k: np.concatenate([c['nodes'][k] for c in children])[srt] for k in ('gid', 'z', 'bz', 'bg')}
+    for c in children:              # blocks stored before the threshold per node: their run's
+        c['nodes'].setdefault('thr', np.full(len(c['nodes']['gid']), thr, np.float32))
+    nodes = {k: np.concatenate([c['nodes'][k] for c in children])[srt] for k in ('gid', 'z', 'bz', 'bg', 'thr')}
+    join = {k: np.sort(np.concatenate([c.get('join', {}).get(k, np.empty(0, np.int64)) for c in children]))
+            for k in ('edge', 'ring')}
 
     def to_global(c, a):            # node indices of a child to gids
         g = c['nodes']['gid']
@@ -947,16 +1028,18 @@ def merge(children, bounds, W, H, thr, top_level):
     seam = ring['gid'][ring['edge_node']]
     p_gid = np.concatenate([c['passes']['gid'] for c in children])
     old = ~np.isin(p_gid, seam)
+    nbw = max([8] + [c['passes']['nb'].shape[1] for c in children])
     passes = dict(gid=p_gid[old],
                   z=np.concatenate([c['passes']['z'] for c in children])[old],
                   own=np.concatenate([to_global(c, c['passes']['own']) for c in children])[old],
-                  nb=np.concatenate([to_global(c, c['passes']['nb']) for c in children])[old],
-                  lab=np.concatenate([c['passes']['lab'] for c in children])[old],
+                  nb=np.concatenate([widen(to_global(c, c['passes']['nb']), nbw) for c in children])[old],
+                  lab=np.concatenate([widen(c['passes']['lab'], nbw) for c in children])[old],
                   steep=np.concatenate([c['passes']['steep'] for c in children])[old])
     s_z, s_own, s_nb, s_lab, s_steep = seam_passes(seam, W, H, ring['gid'], ring['z'], ring['rep'], ring['lab'])
     passes = dict(gid=np.concatenate([passes['gid'], seam]), z=np.concatenate([passes['z'], s_z]),
-                  own=np.concatenate([passes['own'], s_own]), nb=np.concatenate([passes['nb'], s_nb]),
-                  lab=np.concatenate([passes['lab'], s_lab]), steep=np.concatenate([passes['steep'], s_steep]))
+                  own=np.concatenate([passes['own'], s_own]), nb=np.concatenate([passes['nb'], widen(s_nb, nbw)]),
+                  lab=np.concatenate([passes['lab'], widen(s_lab, nbw)]),
+                  steep=np.concatenate([passes['steep'], s_steep]))
 
     def to_index(a):
         i = np.searchsorted(nodes['gid'], np.maximum(a, 0))
@@ -967,7 +1050,7 @@ def merge(children, bounds, W, H, thr, top_level):
     passes['own'] = to_index(passes['own'])
     passes['nb'] = to_index(passes['nb'])
     ring['rep'] = to_index(ring['rep'])
-    out = reduce_block(nodes, passes, ring, bounds, W, H, thr, top_level, persist=True)
+    out = reduce_block(nodes, passes, ring, bounds, W, H, thr, top_level, persist=True, join=join)
     out['stats'] = dict(nodes=int(len(nodes['gid'])), passes=int(len(passes['gid'])), seam=int(len(seam)))
     return out
 
@@ -977,10 +1060,24 @@ def merge(children, bounds, W, H, thr, top_level):
 _READ = None        # the reader, handed to the workers by fork
 
 
+def read_tile(read, b, W, H):
+    """
+    A tile's heights with the ring of one cell `flood_tile` needs, and the other region's cells (JOIN)
+    within two of it (the cells two from another region are kept in the ring: a tile edge between
+    them would hide the one from the other): (zp, (jz, tj, lj)), jz None where there is no JOIN.
+    """
+    h2 = (max(b[0] - 2, 0), min(b[1] + 2, H), max(b[2] - 2, 0), min(b[3] + 2, W))
+    z2 = np.asarray(read(*h2), dtype=np.float32)
+    h1 = (max(b[0] - 1, 0), min(b[1] + 1, H), max(b[2] - 1, 0), min(b[3] + 1, W))
+    zp = z2[h1[0] - h2[0]:z2.shape[0] - (h2[1] - h1[1]), h1[2] - h2[2]:z2.shape[1] - (h2[3] - h1[3])]
+    jz = z2 == JOIN
+    return zp, ((jz, b[0] - h2[0], b[2] - h2[2]) if jz.any() else None)
+
+
 def _tile_job(args):
     b, W, H, thr, top = args
-    halo = (max(b[0] - 1, 0), min(b[1] + 1, H), max(b[2] - 1, 0), min(b[3] + 1, W))
-    return flood_tile(_READ(*halo), b, W, H, thr, top_level=top)
+    zp, jp = read_tile(_READ, b, W, H)
+    return flood_tile(zp, b, W, H, thr, top_level=top, join_pad=jp)
 
 
 class Checkpoint:
@@ -1039,7 +1136,7 @@ class Checkpoint:
             yield level, (i, j), d['records'], d['fwd'], d['block']
 
 
-def run(read, H, W, tile, thr=THRESHOLD, log=None, jobs=1, checkpoint=None):
+def run(read, H, W, tile, thr=THRESHOLD, log=None, jobs=1, checkpoint=None, keep=False):
     """
     `read(r0, r1, c0, c1)` gives a window's heights. Returns the settled tops of P >= thr
     (sorted by top), the forwarding, and per-level statistics. With `jobs` > 1 the tiles are
@@ -1178,7 +1275,239 @@ def run(read, H, W, tile, thr=THRESHOLD, log=None, jobs=1, checkpoint=None):
         if log:
             log(f'level {st["level"]}: {st}')
     rec, stats['forward'] = _gather(records, fwds)
+    if keep:        # for `join`: what is still open beside another region, the labels leading there unresolved
+        return dict(rec=rec, block=final.get('block'), W=W, H=H), stats
     return rec, stats
+
+
+def _shift(part, off):
+    """ A region's run (`run(..., keep=True)`) with every gid moved by `off`, node indices kept. """
+    sh = lambda a: np.where(a >= 0, a + off, a)
+    r = part['rec']
+    rec = dict(r, top=r['top'] + off, col=sh(r['col']), far=sh(r['far']))
+    b = part['block']
+    block = None
+    if b is not None:
+        n = b['nodes']
+        nodes = dict(n, gid=n['gid'] + off, bg=np.where(n['bz'] > -np.inf, n['bg'] + off, n['bg']))
+        passes = dict(b['passes'], gid=b['passes']['gid'] + off, lab=sh(b['passes']['lab']),
+                      steep=sh(b['passes']['steep']))
+        ring = dict(b['ring'], gid=b['ring']['gid'] + off, lab=sh(b['ring']['lab']))
+        join = {k: v + off for k, v in b.get('join', {}).items()}
+        block = dict(nodes=nodes, passes=passes, ring=ring, join=join)
+    return rec, block
+
+
+@njit(cache=True)
+def join_passes(seam, offs, Ws, Hs, rg, rz, rrep, rlab, cptr, cnbr):
+    """
+    The passes at the cells beside another region (`seam`, global gids, sorted), now with all their
+    neighbours: the eight of their own region's grid (region k: gids offs[k] + r * Ws[k] + c) and those
+    across (`cnbr[cptr[i]:cptr[i + 1]]`, global gids), each as the ring has it. Each pass's higher
+    neighbours highest first, one per node (a lower one of a node already there changes nothing):
+    (z, own, ptr, nb, lab, steep), nb and lab flat, pass i's at ptr[i]:ptr[i + 1].
+    """
+    k = len(seam)
+    p_z = np.empty(k, np.float32)
+    p_own = np.full(k, -1, np.int64)
+    p_steep = np.full(k, -1, np.int64)
+    p_ptr = np.zeros(k + 1, np.int64)
+    wmax = 8
+    for i in range(k):
+        wmax = max(wmax, 8 + cptr[i + 1] - cptr[i])
+    sz = np.empty(wmax, np.float32)
+    sg = np.empty(wmax, np.int64)
+    snb = np.empty(wmax, np.int64)
+    slab = np.empty(wmax, np.int64)
+    cand = np.empty(wmax, np.int64)
+    out_nb = np.empty(0, np.int64)
+    out_lab = np.empty(0, np.int64)
+    for sweep in range(2):          # count, then fill
+        tot = 0
+        for i in range(k):
+            v = seam[i]
+            iv = np.searchsorted(rg, v)
+            zv = rz[iv]
+            if sweep == 0:
+                p_z[i] = zv
+                p_own[i] = rrep[iv]
+            m = 0
+            if zv > NO_DATA:
+                reg = np.searchsorted(offs, v, side='right') - 1
+                loc = v - offs[reg]
+                W = Ws[reg]
+                r = loc // W
+                c = loc - r * W
+                nc = 0
+                for dy in range(-1, 2):
+                    for dx in range(-1, 2):
+                        if dy == 0 and dx == 0:
+                            continue
+                        rr = r + dy
+                        cc = c + dx
+                        if rr < 0 or rr >= Hs[reg] or cc < 0 or cc >= W:
+                            continue
+                        cand[nc] = offs[reg] + rr * W + cc
+                        nc += 1
+                for j in range(cptr[i], cptr[i + 1]):
+                    cand[nc] = cnbr[j]
+                    nc += 1
+                for j in range(nc):
+                    q = cand[j]
+                    iq = np.searchsorted(rg, q)
+                    if iq >= len(rg) or rg[iq] != q:
+                        continue
+                    if rz[iq] <= NO_DATA or not _above(rz[iq], q, zv, v):
+                        continue
+                    m = _slot_insert(snb, slab, sz, sg, m, rz[iq], q, rrep[iq], rlab[iq])
+                # one slot per node, its highest; nodes -1 (no node) all kept
+                u = 0
+                for j in range(m):
+                    dup = False
+                    if snb[j] >= 0:
+                        for t in range(u):
+                            if snb[t] == snb[j]:
+                                dup = True
+                                break
+                    if not dup:
+                        snb[u] = snb[j]
+                        slab[u] = slab[j]
+                        u += 1
+                m = u
+            if sweep == 0:
+                tot += m
+                p_ptr[i + 1] = tot
+            else:
+                o = p_ptr[i]
+                for j in range(m):
+                    out_nb[o + j] = snb[j]
+                    out_lab[o + j] = slab[j]
+                if m > 0:
+                    p_steep[i] = slab[0]
+        if sweep == 0:
+            out_nb = np.empty(tot, np.int64)
+            out_lab = np.empty(tot, np.int64)
+    return p_z, p_own, p_ptr, out_nb, out_lab, p_steep
+
+
+def reduce_final(nodes, gid, z, own, ptr, nb, lab, steep):
+    """ The last flood of a joined graph, nothing left open (`join`): its records and forwarding, as
+    `reduce_block` gives them. Passes as `reduce_core` takes them (nb, lab flat at ptr). """
+    order = pass_order(z, gid)
+    n = len(nodes['gid'])
+    (r_top, r_col, r_hz, r_cz, r_far, r_bord, f_key, f_val, carried, up, uz, ug, w_key, w_val, r_cont) = reduce_core(
+        nodes['gid'], nodes['z'], np.zeros(n, np.bool_), nodes['bz'], nodes['bg'], order, gid, z,
+        np.zeros(len(gid), np.bool_), own, ptr, nb, lab, steep, nodes['thr'], True)
+    if carried.any():
+        raise AssertionError('a node left open after the join')
+    srt = np.argsort(f_key)
+    f_key, f_val = f_key[srt], f_val[srt]
+    f_val = resolve_table(f_key, f_val)
+    w_val = resolve(w_val, f_key, f_val)
+    records = dict(top=r_top, col=r_col, hz=r_hz, cz=r_cz, far=resolve(r_far, f_key, f_val), border=r_bord,
+                   contested=r_cont)
+    return dict(records=records, fwd=dict(key=f_key, val=f_val, wkey=w_key, wval=w_val))
+
+
+def join(parts, cross):
+    """
+    Regions run each on its own grid (`run(..., keep=True)`, the other regions' cells JOIN in it),
+    joined into one flood: `parts` [(run, offset)], each region's gids moved by its offset (the
+    ranges apart, increasing); `cross` (a, b): pairs of neighbouring cells of different regions, as
+    global gids. Every pass at a cell beside another region is made again with its neighbours across,
+    and the joined graph is flooded whole, each node at its own region's threshold. Returns what
+    `run` does, every gid global. Exact for the graph: grids plus the pairs across; what the pairs
+    mean (which cells of two grids touch) is the caller's.
+    """
+    offs = np.array([o for _, o in parts], np.int64)
+    if (np.diff(offs) <= 0).any():
+        raise ValueError('offsets must increase')
+    recs, blocks = [], []
+    for part, off in parts:
+        r, b = _shift(part, off)
+        recs.append(r)
+        if b is not None and len(b['nodes']['gid']):
+            blocks.append((b, part))
+    fwd = {}
+    a, b = (np.asarray(x, np.int64) for x in cross)
+    a, b = np.concatenate([a, b]), np.concatenate([b, a])
+    if blocks:
+        nodes = {k: np.concatenate([bl['nodes'][k] for bl, _ in blocks]) for k in ('gid', 'z', 'bz', 'bg', 'thr')}
+        srt = np.argsort(nodes['gid'])
+        nodes = {k: v[srt] for k, v in nodes.items()}
+
+        def to_global(bl, x):
+            g = bl['nodes']['gid']
+            if not len(g):
+                return np.full(x.shape, -1, np.int64)
+            return np.where(x >= 0, g[np.maximum(x, 0)], -1)
+
+        ring = {k: np.concatenate([bl['ring'][k] for bl, _ in blocks]) for k in ('gid', 'z', 'lab')}
+        ring['rep'] = np.concatenate([to_global(bl, bl['ring']['rep']) for bl, _ in blocks])
+        rs = np.argsort(ring['gid'])
+        ring = {k: v[rs] for k, v in ring.items()}
+        seam = np.sort(np.concatenate([bl['join'].get('edge', np.empty(0, np.int64)) for bl, _ in blocks]))
+        seam = seam[np.isin(seam, ring['gid'])]
+        ok = np.isin(a, seam)
+        a, b = a[ok], b[ok]
+        o = np.lexsort((b, a))
+        a, b = a[o], b[o]
+        keepab = np.ones(len(a), np.bool_)
+        keepab[1:] = (a[1:] != a[:-1]) | (b[1:] != b[:-1])
+        a, b = a[keepab], b[keepab]
+        idx = np.searchsorted(seam, a)
+        cptr = np.zeros(len(seam) + 1, np.int64)
+        np.add.at(cptr, idx + 1, 1)
+        cptr = np.cumsum(cptr)
+        # the passes each region kept, as flat lists (their -1 slots skipped by the flood), the seam's made again
+        Ws = np.array([p['W'] for p, _ in parts], np.int64)
+        Hs = np.array([p['H'] for p, _ in parts], np.int64)
+        s_z, s_own, s_ptr, s_nb, s_lab, s_steep = join_passes(seam, offs, Ws, Hs, ring['gid'], ring['z'], ring['rep'],
+                                                              ring['lab'], cptr, b)
+        g_, z_, own_, nb_, lab_, st_, wd_ = [], [], [], [], [], [], []
+        for bl, _ in blocks:
+            P = bl['passes']
+            keep_ = ~np.isin(P['gid'], seam)
+            g_.append(P['gid'][keep_])
+            z_.append(P['z'][keep_])
+            own_.append(to_global(bl, P['own'])[keep_])
+            nb_.append(to_global(bl, P['nb'])[keep_].ravel())
+            lab_.append(P['lab'][keep_].ravel())
+            st_.append(P['steep'][keep_])
+            wd_.append(np.full(int(keep_.sum()), P['nb'].shape[1], np.int64))
+        p_gid = np.concatenate(g_ + [seam])
+        p_z = np.concatenate(z_ + [s_z])
+        widths = np.concatenate(wd_ + [np.diff(s_ptr)])
+        p_ptr = np.zeros(len(p_gid) + 1, np.int64)
+        np.cumsum(widths, out=p_ptr[1:])
+
+        def to_index(x):
+            i = np.searchsorted(nodes['gid'], np.maximum(x, 0))
+            i = np.minimum(i, max(len(nodes['gid']) - 1, 0))
+            ok = (x >= 0) & (nodes['gid'][i] == x) if len(nodes['gid']) else np.zeros(x.shape, np.bool_)
+            return np.where(ok, i, -1)
+
+        p_own = np.concatenate([to_index(o) for o in own_] + [to_index(s_own)])
+        p_nb = np.concatenate([to_index(x) for x in nb_] + [to_index(s_nb)])
+        p_lab = np.concatenate(lab_ + [s_lab])
+        p_steep = np.concatenate(st_ + [s_steep])
+        out = reduce_final(nodes, p_gid, p_z, p_own, p_ptr, p_nb, p_lab, p_steep)
+        jr = dict(out['records'])
+        jr['weak'] = jr.pop('contested')
+        recs.append(jr)
+        fwd = out['fwd']
+    keys = ('top', 'col', 'hz', 'cz', 'far', 'border', 'weak')
+    rec = {k: np.concatenate([r[k] for r in recs]) for k in keys}
+    # the labels each region left at its open edges, and the join's own, on to the tops they lead to
+    none = np.empty(0, np.int64)
+    key = np.concatenate([fwd.get('key', none), fwd.get('wkey', none)])
+    val = np.concatenate([fwd.get('val', none), fwd.get('wval', none)])
+    weak = np.concatenate([np.zeros(len(fwd.get('key', none)), np.bool_), np.ones(len(fwd.get('wkey', none)), np.bool_)])
+    srt = np.argsort(key)
+    rec['far'], hit = resolve_weak(rec['far'], key[srt], val[srt], weak[srt])
+    rec['weak'] = rec['weak'] | hit
+    srt = np.argsort(rec['top'])
+    return {k: v[srt] for k, v in rec.items()}, dict(forward=int(len(key)))
 
 
 def _gather(records, fwds):
@@ -1381,7 +1710,8 @@ class Store:
     def save(self, h, block, keep_open=True):
         """ `block` None: no data. `keep_open` False for the root, which nothing merges. """
         if keep_open:
-            self._write(h, 'blk', None if block is None else {k: block[k] for k in ('nodes', 'passes', 'ring', 'bounds')})
+            self._write(h, 'blk', None if block is None else {k: block[k] for k in ('nodes', 'passes', 'ring', 'bounds', 'join')
+                                                                 if k in block})
         self._write(h, 'rec', None if block is None else dict(records=block['records'], fwd=block['fwd'],
                                                                stats=block.get('stats')))
 
@@ -1453,20 +1783,22 @@ def _ring_mask(zp, b, halo, mask):
     rows = {-1: slice(0, t), 0: slice(t, t + h), 1: slice(t + h, t + h + bot)}
     cols = {-1: slice(0, l), 0: slice(l, l + w), 1: slice(l + w, l + w + rgt)}
     for (dy, dx), m in zip(NEIGHBOURS, mask):
-        if m == '0':
-            zp[rows[dy], cols[dx]] = NO_DATA
+        if m == '0':            # the other region's cells stay its own: open edges until the join
+            v = zp[rows[dy], cols[dx]]
+            zp[rows[dy], cols[dx]] = np.where(v == JOIN, JOIN, NO_DATA)
     return zp
 
 
 def _store_tile_job(args):
     b, W, H, thr, top, h, root, mask, keep = args
     halo = (max(b[0] - 1, 0), min(b[1] + 1, H), max(b[2] - 1, 0), min(b[3] + 1, W))
-    zp = _ring_mask(np.array(_READ(*halo), dtype=np.float32), b, halo, mask)
+    zp, jp = read_tile(_READ, b, W, H)
+    zp = _ring_mask(np.array(zp, dtype=np.float32), b, halo, mask)
     t, l = b[0] - halo[0], b[2] - halo[2]
     if not (zp[t:t + b[1] - b[0], l:l + b[3] - b[2]] > NO_DATA).any():
         Store(root).save(h, None, keep)
         return None
-    o = flood_tile(zp, b, W, H, thr, top_level=top)
+    o = flood_tile(zp, b, W, H, thr, top_level=top, join_pad=jp)
     Store(root).save(h, o, keep)
     return o['stats']
 
@@ -1484,7 +1816,7 @@ def _store_merge_job(args):
 
 
 def run_store(read, fingerprint, store, H, W, tile, thr=THRESHOLD, tiles=None, salt='', log=None, jobs=1,
-              name=None):
+              name=None, keep=False):
     """
     `run`, every tile and merged block kept in `store` (a `Store` or its folder) under a hash of
     what decides it: what is there already is not computed again. The blocks are the ones `run`
@@ -1499,6 +1831,8 @@ def run_store(read, fingerprint, store, H, W, tile, thr=THRESHOLD, tiles=None, s
     A top in the result is settled — the data proves its key col — unless it is flagged
     `border`: its ground reached the edge of the data before its col, and beyond that edge a
     higher col may turn up. `walk_settled` says which parents are proven.
+
+    `keep`: for `join`, as `run(..., keep=True)`: the root's open block is stored too (its hash says so).
     """
     import hashlib
     st = store if isinstance(store, Store) else Store(store)
@@ -1536,7 +1870,7 @@ def run_store(read, fingerprint, store, H, W, tile, thr=THRESHOLD, tiles=None, s
         if fp is None:
             continue
         masks[k] = ''.join('1' if (k[0] + dy, k[1] + dx) in sel else '0' for dy, dx in NEIGHBOURS)
-        hashes[0][k] = sha(f'T|{base}|{k}|{masks[k]}|{fp}')
+        hashes[0][k] = sha(f'T|{base}|{k}|{masks[k]}|{fp}' + ('|open' if keep and top else ''))
     children = [dict() for _ in range(depth + 1)]
     for level in range(1, depth + 1):
         groups = {}
@@ -1545,7 +1879,8 @@ def run_store(read, fingerprint, store, H, W, tile, thr=THRESHOLD, tiles=None, s
         for p, kids in groups.items():
             kids.sort()
             children[level][p] = [h for _, h in kids]
-            hashes[level][p] = sha(f'B|{base}|{mbase}|{level}|{p}|' + ' '.join(f'{k}:{h}' for k, h in kids))
+            hashes[level][p] = sha(f'B|{base}|{mbase}|{level}|{p}|' + ' '.join(f'{k}:{h}' for k, h in kids)
+                                   + ('|open' if keep and level == depth else ''))
     stats = dict(tiles=[], levels=[], selected=len(sel), with_data=len(hashes[0]))
     todo = [k for k in keys if k in hashes[0] and not st.has(hashes[0][k])]
     stats['flooded'] = len(todo)
@@ -1568,7 +1903,7 @@ def run_store(read, fingerprint, store, H, W, tile, thr=THRESHOLD, tiles=None, s
                 yield fn(x)
 
     try:
-        args = [(bounds(0, k), W, H, thr, top, hashes[0][k], st.root, masks[k], not top) for k in todo]
+        args = [(bounds(0, k), W, H, thr, top, hashes[0][k], st.root, masks[k], keep or not top) for k in todo]
         if log:
             from tqdm import tqdm
             bar = tqdm(total=len(args), unit='tile', file=sys.stdout, mininterval=0, smoothing=0.05,
@@ -1585,7 +1920,7 @@ def run_store(read, fingerprint, store, H, W, tile, thr=THRESHOLD, tiles=None, s
         stats['tile_seconds'] = time.time() - t0
         for level in range(1, depth + 1):
             t1 = time.time()
-            work = [(bounds(level, p), children[level][p], W, H, thr, level == depth, h, st.root, level < depth)
+            work = [(bounds(level, p), children[level][p], W, H, thr, level == depth, h, st.root, keep or level < depth)
                     for p, h in sorted(hashes[level].items(), key=lambda x: morton(x[0])) if not st.has(h)]
             lv = dict(level=level, blocks=len(hashes[level]), merged=len(work), nodes=0, passes=0, seam=0)
             for o in each(_store_merge_job, work):
@@ -1605,6 +1940,10 @@ def run_store(read, fingerprint, store, H, W, tile, thr=THRESHOLD, tiles=None, s
     if name:
         st.record_run(name, dict(H=H, W=W, tile=tile, threshold=thr, salt=salt, time=time.strftime('%Y-%m-%d %H:%M')),
                       [h for lv in hashes for h in lv.values()])
+    if keep:
+        root = next(iter(hashes[depth].values()), None)
+        block = st.block(root) if root is not None else None
+        return dict(rec=rec, block=block, W=W, H=H), stats
     return rec, stats
 
 
@@ -2000,7 +2339,7 @@ def world_tile(lat, lon):
     every tile Copernicus GLO-30 has; where GLO-30 withholds one, GLO-90 at 3″); the ocean (Copernicus's
     water-body mask, class 1) no data, every other cell lifted by LIFT, lakes and rivers included, so
     that a canal joins what it joins. None where Copernicus has no tile (the open ocean, and
-    the few land tiles it withholds: those read as no data, an edge).
+    the few land tiles it withholds and GLO-90 does not have either): the sea there.
     """
     import rasterio
     lon = (lon + 180) % 360 - 180
@@ -2014,12 +2353,12 @@ def world_tile(lat, lon):
             raise FileNotFoundError(f'{model_tile(lat, lon)}: fetch it first (gedtm30.py fetch)')
         z = read_model(model_tile(lat, lon))
     z = np.where(np.isfinite(z) & (z > -1000), z + LIFT, NO_DATA).astype(np.float32)
-    try:
-        wbm = (_from_90(rasterio.open(_glo90_name(lat, lon, 'WBM')).read(1)) if coarse
-               else _to_arc(rasterio.open(_glo_name(lat, lon, 'WBM')).read(1)))
-        z[wbm == 1] = NO_DATA
-    except rasterio.errors.RasterioIOError:
-        pass
+    # The ocean (the water-body mask's class 1) is the sea: final, nothing beyond. A tile without its
+    # mask cannot tell the sea from a hole in the heights, and a hole read as the sea would cut the
+    # ground it lies in two: refused (2026-12-16; it was skipped, and the ocean read as land).
+    wbm = (_from_90(rasterio.open(_glo90_name(lat, lon, 'WBM')).read(1)) if coarse
+           else _to_arc(rasterio.open(_glo_name(lat, lon, 'WBM')).read(1)))
+    z[wbm == 1] = SEA
     for r, c, h in _BURN.get((lat, lon), ()):
         if z[r, c] > NO_DATA:
             z[r, c] = max(z[r, c], h + LIFT)
@@ -2030,7 +2369,7 @@ def world_reader(north, west):
     """Windows of the 1″ world grid whose cell (0, 0) is centred at (north, west); see `world_tile`."""
 
     def read(a, b, c, e):
-        z = np.full((b - a, e - c), NO_DATA, np.float32)
+        z = np.full((b - a, e - c), SEA, np.float32)     # a degree Copernicus has no tile of: open ocean
         cache = _DS.setdefault(os.getpid(), {})
         for ty in range(a // ARC, (b - 1) // ARC + 1):
             for tx in range(c // ARC, (e - 1) // ARC + 1):

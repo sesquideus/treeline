@@ -86,6 +86,38 @@ class AsGivenTests(unittest.TestCase):
         self.assertTrue(np.all(corr == 0))
 
 
+class GridEdgeTests(unittest.TestCase):
+    """ A height grid ending inside the window: its cells keep their correction whatever the window. """
+
+    class Edge:
+        # a grid of +1.5 m west of x = EDGE (in the frame's metres, here passed through as lon), none east of it
+        EDGE = 4200700.0
+
+        def transform(self, x, y, z):
+            x = np.asarray(x, np.float64)
+            return x, y, np.where(x < self.EDGE, 1.5, np.inf)
+
+    def st(self):
+        class Same:
+            def transform(self, x, y):
+                return x, y
+        return dict(to_ll=Same(), egm={'X': self.Edge()})
+
+    def test_cells_inside_the_grid_keep_their_value_in_any_window(self):
+        st = self.st()
+        for w in (800, 1200, 1600, 2600):
+            corr = joint.correction(st, 'X', 4200000.0, 2600000.0, 1.0, 50, w)
+            inside = (np.arange(w) + 0.5) < self.Edge.EDGE - 4200000.0
+            self.assertTrue(np.allclose(corr[:, inside], 1.5), w)
+            far = (np.arange(w) + 0.5) > self.Edge.EDGE - 4200000.0 + 25
+            self.assertTrue(np.isnan(corr[:, far]).all(), w)
+
+    def test_no_grid_anywhere_is_nan(self):
+        st = self.st()
+        corr = joint.correction(st, 'X', 4300000.0, 2600000.0, 1.0, 20, 30)
+        self.assertTrue(np.isnan(corr).all())
+
+
 class StoreKeyTests(unittest.TestCase):
     def test_a_source_is_keyed_by_its_own_grids_only(self):
         at, si = joint.height_system('AT'), joint.height_system('SI')
