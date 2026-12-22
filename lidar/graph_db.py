@@ -527,7 +527,7 @@ def _countries_job(idx):
 
 
 def countries_of(lat, lon, jobs=1):
-    """ OSM's countries at each point (`borders.Borders`: within 100 m of a line both, 10 m in Europe); '' where none. """
+    """ OSM's countries at each point (`borders.Borders`: within 100 m of a line both; pinned points as set); '' where none. """
     global _B
     import borders
     _B = (np.asarray(lat), np.asarray(lon), borders.Borders())

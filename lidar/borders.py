@@ -36,15 +36,12 @@ except ImportError:                                  # imported as lidar.borders
 
 DIR = _path('borders', env='TREELINE_BORDERS')
 TOL = 100.0                                          # metres: on the line, in both countries
-#: in Europe the outlines are cadastral, metres off at most: a point inside a European country is in its neighbour
-#: too only this near the line (Rysy's 2503 m top, tens of metres from the line, is Slovak alone; the user, 2026-12-22)
-TOL_EUROPE = 10.0
-EUROPE_BOX = (34.0, 72.0, -25.0, 60.0)              # S, N, W, E: Europe to the Urals (Russia beyond keeps 100 m)
-
-
-def in_europe(lat, lon):
-    s, n, w, e = EUROPE_BOX
-    return s <= lat <= n and w <= lon <= e
+#: points whose countries the user set by hand, beating the band: (lat, lon, within metres, codes, why). A narrower band
+#: for Europe (10 m) was tried 2026-12-22 and dropped: OSM's line misses real border summits by 13-90 m (Babia hora
+#: 26 m, Veľká Javorina, Klin), as far as it misses Rysy's Slovak top (30 m); 2034 tops lost a country.
+PINNED = [
+    (49.17934, 20.08843, 20.0, {'sk'}, "Rysy's higher top (2503 m) is Slovak; the border top is the lower NW one (the user, 2026-12-22)"),
+]
 OVERPASS = 'https://overpass-api.de/api/interpreter'
 OSM_API = 'https://api.openstreetmap.org/api/0.6'
 AGENT = 'treeline-client/0.1'
@@ -61,19 +58,8 @@ CARVE_SOUTH = {'EH': ('MA', 27 + 40 / 60)}
 
 
 class Borders:
-    def __init__(self, folder=DIR, tol=TOL, tol_europe=TOL_EUROPE, europe=None):
-        self.tol, self.tol_europe = tol, tol_europe
-        if europe is None:                           # Natural Earth's continents, by ISO code
-            europe = set()
-            if not os.path.exists(NATURAL_EARTH):
-                print(f'borders: no {NATURAL_EARTH}: the 10 m band in Europe is off, 100 m everywhere',
-                      file=sys.stderr, flush=True)
-            else:
-                for f in json.load(open(NATURAL_EARTH))['features']:
-                    pr = f['properties']
-                    if pr.get('CONTINENT') == 'Europe' and pr.get('ISO_A2_EH', '-99') != '-99':
-                        europe.add(pr['ISO_A2_EH'].lower())
-        self.europe = set(europe)
+    def __init__(self, folder=DIR, tol=TOL, pinned=PINNED):
+        self.tol, self.pinned = tol, list(pinned)
         self.codes, self.geoms = [], []
         for f in sorted(glob.glob(os.path.join(folder, '*.geojson'))):
             for feat in json.load(open(f))['features']:
@@ -94,17 +80,14 @@ class Borders:
         `tol` of it, the countries whose outline is near enough to have a say (empty: no outline on
         disk reaches here, and the caller's fallback must decide), and whether a border is that near.
         """
+        for la, lo, r, codes, _ in self.pinned:
+            if math.hypot((lat - la) * 111320, (lon - lo) * 111320 * math.cos(math.radians(lat))) <= r:
+                return set(codes), set(codes), False
         if self.tree is None:
             return set(), set(), False
         p, area = Point(lon, lat), self.near(lat, lon)
-        cand = list(self.tree.query(area))
-        # the band from where the point is and every outline near it (both sides of a line alike): 10 m in Europe's
-        # box where all are European countries (French Guiana, Ceuta or a Caucasus border keep 100 m)
-        if self.tol_europe < self.tol and in_europe(lat, lon) and cand and \
-                all(self.codes[i] in self.europe for i in cand if self.geoms[i].distance(p) * 111320 <= self.tol * 2):
-            area = self.near(lat, lon, self.tol_europe)
         inside, known, edge = set(), set(), False
-        for i in cand:
+        for i in self.tree.query(area):
             known.add(self.codes[i])
             on = self.edges[i].intersects(area)
             edge = edge or on
