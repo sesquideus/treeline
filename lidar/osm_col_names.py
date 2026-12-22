@@ -12,7 +12,9 @@ or the `name:xx` the plain name repeats). NAME_ONLY=1 (2026-12-15, after every r
 with a height names the col only if the two agree within MATCH_DH metres (30); one without, only within NO_ELE_RADIUS (100);
 the rest go to OUT's -review.json.
 
-KIND=summit does the same for the database's unnamed summits (the FABDEM world import left many)
+KIND=summit does the same for the database's unnamed summits (the FABDEM world import left many); with COUNTRY=all NAME_ONLY=1
+(2026-12-22, the graph rebuild's new tops had no names) every summit is paired with the OSM peaks within RADIUS, nearest
+first, one to one, named summits included (they keep theirs, and the peak on them names no other)
 from the named OSM peaks, RADIUS 150 by default; a name another point already holds is not taken
 but listed (it may be a duplicate summit).
 
@@ -79,7 +81,10 @@ MULTI = dict(ch=('de', 'fr', 'it', 'rm'), it=('it', 'de', 'fr', 'sl'), be=('nl',
 
 # OSM names that are no names: a generic word alone, "unnamed", or the European watershed's label on 49 saddles
 GENERIC = {'sattel', 'paso', 'passo', 'sella', 'col', 'collado', 'el collado', 'törl', 'sedlo', 'przełęcz', 'pass', 'joch',
-           'scharte', 'forcella', 'puerto', 'б/н', 'б/н.', 'безымянный', 'перевал', 'unnamed', 'no name', 'sin nombre', 's/n'}
+           'scharte', 'forcella', 'puerto', 'б/н', 'б/н.', 'безымянный', 'перевал', 'unnamed', 'no name', 'sin nombre', 's/n',
+           # peaks (KIND=summit, 2026-12-22): survey labels and "peak" alone
+           '삼각점', '三角点', '三等三角点', '二等三角点', '一等三角点', 'p.', 'p', 'i', 'trig', 'trig point', 'tp', 'vrh', 'vrch',
+           'kóta', 'kota', 'peak', 'summit', 'gipfel', 'sommet', 'cima', 'вершина', 'высота', 'отм.'}
 
 
 # OSM name:xx keys that are no language codes, or another language's: Ladin tagged as Ladino ('lad') or 'ldl'
@@ -168,11 +173,39 @@ if KIND == 'col':
     if not ALL:
         cols = cols.filter(point__countries__code__iexact=COUNTRY)
     cols = list(cols.select_related('point', 'key_for__point').prefetch_related('point__countries'))
+elif ALL:
+    # every summit (1.8 M after the graph rebuild): plain rows; a named summit takes the OSM peak on it too, so that
+    # peak never names an unnamed top beside it; objects only for the unnamed ones paired
+    rows = Summit.objects.values_list('pk', 'point__name', 'point__location')
+    near = []
+    for pk, name, loc in rows.iterator(chunk_size=20000):
+        if loc is None:
+            continue
+        gy, gx = math.floor(loc.y * 50), math.floor(loc.x * 50)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                for s in grid.get((gy + dy, gx + dx), []):
+                    d = metres((loc.y, loc.x), (s['lat'], s['lon']))
+                    if d <= RADIUS:
+                        near.append((d, pk, name is not None, s))
+    near.sort(key=lambda x: x[0])
+    took_s, took_p, keep = set(), set(), []
+    for d, pk, named, s in near:
+        if pk in took_s or s['id'] in took_p:
+            continue
+        took_s.add(pk), took_p.add(s['id'])
+        if not named:
+            keep.append((d, pk, s))
+    objs = {o.pk: o for o in Summit.objects.filter(pk__in=[k for _, k, _ in keep])
+            .select_related('point').prefetch_related('point__countries')}
+    cols = list(objs.values())
 else:
     cols = list(Summit.objects.filter(point__countries__code__iexact=COUNTRY, point__name__isnull=True)
                 .select_related('point', 'key_col__point', 'prominence_parent__point'))
 pairs = []
-for c in cols:
+if KIND == 'summit' and ALL:
+    pairs = [(d, objs[pk], s) for d, pk, s in keep]
+for c in ([] if KIND == 'summit' and ALL else cols):
     here = (c.point.location.y, c.point.location.x)
     gy, gx = math.floor(here[0] * 50), math.floor(here[1] * 50)
     for dy in (-1, 0, 1):
@@ -189,6 +222,7 @@ for d, c, s in pairs:
         continue
     used_col.add(c.pk), used_saddle.add(s['id'])
     p = c.point
+    label = str(c.key_for.point) if KIND == 'col' else str(p)
     if NAME_ONLY:
         h = ele(s.get('ele'))
         why = (f'heights {h:g} and {p.altitude:.1f} m differ by more than {MATCH_DH:g} m' if h is not None and abs(h - p.altitude) > MATCH_DH
@@ -199,7 +233,7 @@ for d, c, s in pairs:
         if why is None and lang is None:
             why = 'the language of its name is unknown'
         if why:
-            review.append(dict(col=p.pk, at=[p.location.y, p.location.x], alt=p.altitude, summit=str(c.key_for.point),
+            review.append(dict(col=p.pk, at=[p.location.y, p.location.x], alt=p.altitude, summit=label,
                                saddle=s['name'], saddle_at=[s['lat'], s['lon']], ele=s.get('ele'), m=round(d), why=why))
             continue
         other = {LANG_FIX.get(k, k): v for k, v in (s.get('other_names') or {}).items() if k not in NOT_LANG}
@@ -207,11 +241,11 @@ for d, c, s in pairs:
         if len(name) > NAME_MAX:          # "A - B - C" in three languages: the one in the col's language, if it fits
             name = other.get(LANG_FIX.get(lang, lang)) or ''
             if not name or len(name) > NAME_MAX:
-                review.append(dict(col=p.pk, at=[p.location.y, p.location.x], alt=p.altitude, summit=str(c.key_for.point),
+                review.append(dict(col=p.pk, at=[p.location.y, p.location.x], alt=p.altitude, summit=label,
                                    saddle=s['name'], saddle_at=[s['lat'], s['lon']], ele=s.get('ele'), m=round(d),
                                    why=f'name longer than {NAME_MAX} characters'))
                 continue
-        col_names.append(dict(point=p.pk, was=[p.location.y, p.location.x], summit=str(c.key_for.point), name=name,
+        col_names.append(dict(point=p.pk, was=[p.location.y, p.location.x], summit=label, name=name,
                               lang=lang, names=[dict(lang=k, name=v) for k, v in sorted(other.items()) if v and v != name and len(v) <= NAME_MAX],
                               source='OpenStreetMap'))
         continue
