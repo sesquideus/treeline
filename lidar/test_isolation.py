@@ -296,3 +296,20 @@ class Lidar(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DistancesTests(unittest.TestCase):
+    """ terrain.distances: the plane shortcut for many points keeps the nearest exact (review 2026-12-22: the parallel
+    at lat0 alone was 14 m off at 20 km, 168 m at 45 km at 70 N, wider than the exact window). """
+
+    def test_nearest_is_exact_far_north_and_mid(self):
+        import terrain as T
+        rng = np.random.default_rng(1)
+        for lat0, r in ((49.0, 20000), (70.0, 45000), (30.0, 49000)):
+            az, dist = rng.uniform(0, 360, 3000), rng.uniform(0.5 * r, r, 3000)
+            lon, lat, _ = T.geod().fwd(np.full(3000, 19.0), np.full(3000, lat0), az, dist)
+            exact = np.asarray(T.geod().inv(np.full(3000, 19.0), np.full(3000, lat0), lon, lat)[2])
+            d = T.distances(19.0, lat0, lon, lat)
+            self.assertEqual(d.argmin(), exact.argmin())
+            self.assertAlmostEqual(d.min(), exact.min(), places=3)
+            self.assertLess(np.abs(d - exact).max(), 2.5)

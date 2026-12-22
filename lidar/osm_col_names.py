@@ -33,6 +33,7 @@ from mountains.models import Col, NamedPoint, Summit
 COUNTRY = os.environ['COUNTRY'].lower()
 ALL = COUNTRY == 'all'
 NAME_ONLY = bool(os.environ.get('NAME_ONLY'))
+NAME_MAX = NamedPoint._meta.get_field('name').max_length    # 64
 MATCH_DH = float(os.environ.get('MATCH_DH', 30))
 NO_ELE_RADIUS = float(os.environ.get('NO_ELE_RADIUS', 100))
 PEAKS = os.environ['PEAKS']
@@ -202,8 +203,16 @@ for d, c, s in pairs:
                                saddle=s['name'], saddle_at=[s['lat'], s['lon']], ele=s.get('ele'), m=round(d), why=why))
             continue
         other = {LANG_FIX.get(k, k): v for k, v in (s.get('other_names') or {}).items() if k not in NOT_LANG}
-        col_names.append(dict(point=p.pk, was=[p.location.y, p.location.x], summit=str(c.key_for.point), name=s['name'],
-                              lang=lang, names=[dict(lang=k, name=v) for k, v in sorted(other.items()) if v and v != s['name']],
+        name = s['name']
+        if len(name) > NAME_MAX:          # "A - B - C" in three languages: the one in the col's language, if it fits
+            name = other.get(LANG_FIX.get(lang, lang)) or ''
+            if not name or len(name) > NAME_MAX:
+                review.append(dict(col=p.pk, at=[p.location.y, p.location.x], alt=p.altitude, summit=str(c.key_for.point),
+                                   saddle=s['name'], saddle_at=[s['lat'], s['lon']], ele=s.get('ele'), m=round(d),
+                                   why=f'name longer than {NAME_MAX} characters'))
+                continue
+        col_names.append(dict(point=p.pk, was=[p.location.y, p.location.x], summit=str(c.key_for.point), name=name,
+                              lang=lang, names=[dict(lang=k, name=v) for k, v in sorted(other.items()) if v and v != name and len(v) <= NAME_MAX],
                               source='OpenStreetMap'))
         continue
     summit = c.key_for if KIND == 'col' else c   # the summit whose prominence the height moves

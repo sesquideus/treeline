@@ -21,7 +21,7 @@ class BordersTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         outline(self.dir, 'UA', box(22.0, 48.0, 24.0, 50.0))        # its western border at 22° E
-        self.b = Borders(self.dir, tol=100)
+        self.b = Borders(self.dir, tol=100, europe=set())             # 100 m: outside Europe's rule
         self.ne = lambda exclude: {'pl', 'ua'} - exclude            # the coarse outline: both, padded
 
     def test_well_inside(self):
@@ -39,9 +39,25 @@ class BordersTests(unittest.TestCase):
 
     def test_two_outlines_share_the_line(self):
         outline(self.dir, 'PL', box(20.0, 48.0, 22.0, 50.0))
-        b = Borders(self.dir, tol=100)
+        b = Borders(self.dir, tol=100, europe=set())
         self.assertEqual(b.decide(49.0, 21.95, lambda exclude: {'ua'} - exclude), {'pl'})      # an outline beats NE
         self.assertEqual(b.decide(49.0, 22.0003, lambda exclude: set()), {'pl', 'ua'})
+
+
+    def test_in_europe_ten_metres(self):
+        outline(self.dir, 'PL', box(20.0, 48.0, 22.0, 50.0))
+        b = Borders(self.dir, tol=100, europe={'pl', 'ua'})
+        self.assertEqual(b.decide(49.0, 22.0005, lambda exclude: set()), {'ua'})          # 37 m in: Ukraine alone
+        self.assertEqual(b.decide(49.0, 22.0001, lambda exclude: set()), {'pl', 'ua'})    # 7 m: both
+        c = Borders(self.dir, tol=100, europe={'pl'})                    # the neighbour's side is not Europe
+        self.assertEqual(c.decide(49.0, 22.0005, lambda exclude: set()), {'pl', 'ua'})
+
+    def test_outside_europe_100_metres_whatever_the_code(self):
+        d = tempfile.mkdtemp()                                          # French Guiana: France's outline, South America
+        outline(d, 'FR', box(-54.0, 3.0, -52.0, 5.0))
+        outline(d, 'SR', box(-56.0, 3.0, -54.0, 5.0))
+        b = Borders(d, tol=100, europe={'fr'})
+        self.assertEqual(b.decide(4.0, -53.9995, lambda exclude: set()), {'fr', 'sr'})
 
 
 class AdjustTests(unittest.TestCase):

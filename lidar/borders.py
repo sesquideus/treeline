@@ -36,6 +36,15 @@ except ImportError:                                  # imported as lidar.borders
 
 DIR = _path('borders', env='TREELINE_BORDERS')
 TOL = 100.0                                          # metres: on the line, in both countries
+#: in Europe the outlines are cadastral, metres off at most: a point inside a European country is in its neighbour
+#: too only this near the line (Rysy's 2503 m top, tens of metres from the line, is Slovak alone; the user, 2026-12-22)
+TOL_EUROPE = 10.0
+EUROPE_BOX = (34.0, 72.0, -25.0, 60.0)              # S, N, W, E: Europe to the Urals (Russia beyond keeps 100 m)
+
+
+def in_europe(lat, lon):
+    s, n, w, e = EUROPE_BOX
+    return s <= lat <= n and w <= lon <= e
 OVERPASS = 'https://overpass-api.de/api/interpreter'
 OSM_API = 'https://api.openstreetmap.org/api/0.6'
 AGENT = 'treeline-client/0.1'
@@ -46,11 +55,25 @@ LESS = {'RU': ['UA']}
 #: what TreeLine records apart that OSM has no country outline for: carved from the country whose
 #: outline holds it along Natural Earth's line (its ADM0_A3), the code TreeLine gave it
 CARVE = {'XC': ('CY', 'CYN'), 'XS': ('SO', 'SOL')}
+#: the same along a line of latitude, (holder, south of it): Western Sahara apart from Morocco (the user, 2026-12-22),
+#: OSM's Morocco south of 27°40' N, the territory's border (Natural Earth's W. Sahara is only the zone east of the berm)
+CARVE_SOUTH = {'EH': ('MA', 27 + 40 / 60)}
 
 
 class Borders:
-    def __init__(self, folder=DIR, tol=TOL):
-        self.tol = tol
+    def __init__(self, folder=DIR, tol=TOL, tol_europe=TOL_EUROPE, europe=None):
+        self.tol, self.tol_europe = tol, tol_europe
+        if europe is None:                           # Natural Earth's continents, by ISO code
+            europe = set()
+            if not os.path.exists(NATURAL_EARTH):
+                print(f'borders: no {NATURAL_EARTH}: the 10 m band in Europe is off, 100 m everywhere',
+                      file=sys.stderr, flush=True)
+            else:
+                for f in json.load(open(NATURAL_EARTH))['features']:
+                    pr = f['properties']
+                    if pr.get('CONTINENT') == 'Europe' and pr.get('ISO_A2_EH', '-99') != '-99':
+                        europe.add(pr['ISO_A2_EH'].lower())
+        self.europe = set(europe)
         self.codes, self.geoms = [], []
         for f in sorted(glob.glob(os.path.join(folder, '*.geojson'))):
             for feat in json.load(open(f))['features']:
@@ -60,9 +83,9 @@ class Borders:
         self.edges = [g.boundary for g in self.geoms]
         self.coarse = 0                              # points no outline on disk covered
 
-    def near(self, lat, lon):
-        """The ellipse of radius `tol` metres around a point, in degrees."""
-        r = self.tol / 111320.0
+    def near(self, lat, lon, tol=None):
+        """The ellipse of radius `tol` metres (default the general one) around a point, in degrees."""
+        r = (self.tol if tol is None else tol) / 111320.0
         return affinity.scale(Point(lon, lat).buffer(r, 16), 1 / max(math.cos(math.radians(lat)), 1e-6), 1)
 
     def countries(self, lat, lon):
@@ -74,8 +97,14 @@ class Borders:
         if self.tree is None:
             return set(), set(), False
         p, area = Point(lon, lat), self.near(lat, lon)
+        cand = list(self.tree.query(area))
+        # the band from where the point is and every outline near it (both sides of a line alike): 10 m in Europe's
+        # box where all are European countries (French Guiana, Ceuta or a Caucasus border keep 100 m)
+        if self.tol_europe < self.tol and in_europe(lat, lon) and cand and \
+                all(self.codes[i] in self.europe for i in cand if self.geoms[i].distance(p) * 111320 <= self.tol * 2):
+            area = self.near(lat, lon, self.tol_europe)
         inside, known, edge = set(), set(), False
-        for i in self.tree.query(area):
+        for i in cand:
             known.add(self.codes[i])
             on = self.edges[i].intersects(area)
             edge = edge or on
@@ -230,6 +259,17 @@ def adjust(geoms, props, natural_earth=NATURAL_EARTH):
         geoms[code] = part
         geoms[holder] = geoms[holder].difference(part)
         props[code] = dict(name=a3, source=f"{props[holder]['source']}, carved from {holder} along Natural Earth's line")
+        props[holder]['less'] = props[holder].get('less', []) + [code]
+    for code, (holder, lat) in CARVE_SOUTH.items():
+        if holder not in geoms:
+            continue
+        from shapely.geometry import box
+        part = geoms[holder].intersection(box(-180, -90, 180, lat))
+        if part.is_empty:
+            continue
+        geoms[code] = part
+        geoms[holder] = geoms[holder].difference(part)
+        props[code] = dict(name=code, source=f"{props[holder]['source']}, carved from {holder} south of {lat:.4f} N")
         props[holder]['less'] = props[holder].get('less', []) + [code]
 
 

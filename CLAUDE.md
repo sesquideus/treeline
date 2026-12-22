@@ -145,7 +145,8 @@ redone on GEDTM30.
 
 Countries come from OpenStreetMap's borders (`$TREELINE_DATA/borders/*.geojson`, made by
 `lidar/osm_borders.py` from an extract or fetched by `lidar/borders.py fetch PL SK …`): a point
-within 100 m of a line is in both countries. Natural Earth (a few hundred metres off, padded by
+within 100 m of a line is in both countries (10 m in Europe, where the outlines are cadastral and every
+outline near the point is a European country's). Natural Earth (a few hundred metres off, padded by
 1 km) decides only where no outline is on disk, and `catchments_changeset.py` says how many tops
 that was: fetch the outlines of every country a run touches before it.
 

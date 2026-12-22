@@ -52,7 +52,29 @@ def distances(lon0, lat0, lon, lat):
     lat = np.asarray(lat, np.float64)
     if lon.size == 0:
         return np.zeros(0)
-    return np.asarray(geod().inv(np.full(lon.shape, lon0), np.full(lat.shape, lat0), lon, lat)[2])
+    if lon.size <= 16:
+        return np.asarray(geod().inv(np.full(lon.shape, lon0), np.full(lat.shape, lat0), lon, lat)[2])
+    # many points: exact (the geodesic) only for those that may be nearest; the rest approximate, so a
+    # caller comparing them against a radius is off by as much: within 50 km the ellipsoid's local plane
+    # (meridian and prime-vertical radii, the parallel's at each point's mid-latitude), under 2 m off at
+    # 50 km (measured to 70 N); beyond, the sphere, under 0.6 % off.
+    A, F = 6378137.0, 1 / 298.257223563
+    E2 = F * (2 - F)
+    p0 = math.radians(lat0)
+    w = 1 - E2 * math.sin(p0) ** 2
+    M, N = A * (1 - E2) / w ** 1.5, A / math.sqrt(w)
+    dy = np.radians(lat - lat0) * M
+    dx = np.radians((lon - lon0 + 180) % 360 - 180) * N * np.cos(np.radians((lat + lat0) / 2))
+    d = np.hypot(dx, dy)
+    if d.max() < 50000:
+        near = d <= d.min() * 1.0001 + 5.0
+    else:
+        p1 = np.radians(lat)
+        a = np.sin((p1 - p0) / 2) ** 2 + math.cos(p0) * np.cos(p1) * np.sin(np.radians(lon - lon0) / 2) ** 2
+        d = 2 * R_EARTH * np.arcsin(np.minimum(1.0, np.sqrt(a)))
+        near = d <= d.min() * 1.015 + 100.0
+    d[near] = geod().inv(np.full(int(near.sum()), lon0), np.full(int(near.sum()), lat0), lon[near], lat[near])[2]
+    return d
 
 
 def haversine(lon0, lat0, lon1, lat1):
@@ -627,6 +649,12 @@ class GridTerrain:
 
     # the tree
     def roots(self):
+        if getattr(self, '_roots', None) is not None:
+            return self._roots
+        self._roots = self._roots_()
+        return self._roots
+
+    def _roots_(self):
         out = []
         for la, lo in self.tiles():
             if self.tile_path(la, lo) is None or not os.path.exists(self.tile_path(la, lo)):
