@@ -1,10 +1,24 @@
 from cairn.views import OrderableListView
 from django.contrib.gis.measure import D
+from django.core.paginator import Paginator
+from django.utils.functional import cached_property
 from django.db.models import F
 
 from mountains.forms.filter import SummitFilterForm
 from mountains.models import NamedPoint, Summit
 from mountains.views.cache import CachedPageMixin
+
+
+class CountedPaginator(Paginator):
+    """ A paginator that counts another queryset of the same rows (one Postgres counts faster). """
+
+    def __init__(self, *args, count_queryset=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.count_queryset = count_queryset
+
+    @cached_property
+    def count(self):
+        return self.count_queryset.count() if self.count_queryset is not None else super().count
 
 
 def within(qs, name, bounds, convert=float):
@@ -88,8 +102,16 @@ class MountainListView(CachedPageMixin, OrderableListView):
             # the form takes kilometres because that is what the column shows.
             qs = within(qs, 'isolation', isolation, convert=lambda km: D(km=km))
 
-        self.queryset = qs
+        # the page: an inner join to the point (every summit has one). With the left join Django makes of the nullable
+        # one-to-one, Postgres sorted all 1.8 M rows for a page (1.4 s); this way it walks the altitude index (33 ms).
+        # The count: without it, where Postgres leaves the left joins out (0.03 s, against 0.3 s inner-joined).
+        self.count_queryset = qs
+        self.queryset = qs.filter(point__isnull=False)
         return super().get_queryset()
+
+    def get_paginator(self, queryset, per_page, orphans=0, allow_empty_first_page=True, **kwargs):
+        return CountedPaginator(queryset, per_page, orphans=orphans, allow_empty_first_page=allow_empty_first_page,
+                                count_queryset=getattr(self, 'count_queryset', None), **kwargs)
 
     def get_ordering(self):
         """

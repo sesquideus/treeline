@@ -5,6 +5,7 @@ from django.forms import CharField
 
 from core.fields import CountryMultipleChoiceField, CountryPicker, RangeFormField
 from core.models import Country
+from mountains.models import NamedPoint
 
 
 class FilterForm(forms.Form):
@@ -27,8 +28,11 @@ class FilterForm(forms.Form):
         key = versioned_key(f'country-counts:{self.counted}')
         counts = cache.get(key)
         if counts is None:
-            counts = dict(Country.objects.annotate(n=Count(f'namedpoint__{self.counted}'))
-                          .filter(n__gt=0).values_list('code', 'n'))
+            # from the countries' join table, inner-joined to the summits (or cols): 0.4 s at 1.8 M summits, where
+            # counting from Country through a left join to every point took 2 s
+            through = NamedPoint.countries.through
+            counts = dict(through.objects.filter(**{f'namedpoint__{self.counted}__isnull': False})
+                          .values_list('country__code').annotate(n=Count('pk')).values_list('country__code', 'n'))
             cache.set(key, counts, 24 * 3600)
         chosen = self.data.getlist('countries') if hasattr(self.data, 'getlist') else self.data.get('countries') or []
         chosen = {chosen} if isinstance(chosen, str) else set(chosen)

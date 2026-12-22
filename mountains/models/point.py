@@ -54,7 +54,7 @@ class NamedPoint(AdminModel):
     name = models.CharField(max_length=64, null=True, blank=True, unique=True)
 
     location = models.PointField(geography=True, dim=2, srid=4326, null=True, blank=True)
-    altitude = models.FloatField(null=False, blank=False,
+    altitude = models.FloatField(null=False, blank=False, db_index=True,    # the summit list's default order
                                  help_text='As the source gives it, in `altitude_datum`')
     altitude_datum = models.ForeignKey(VerticalDatum, null=True, blank=True,
                                        on_delete=models.PROTECT, related_name='+',
