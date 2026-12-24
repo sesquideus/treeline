@@ -383,6 +383,16 @@ class Command(BaseCommand):
         self.stdout.write(f'  ~ "{r["old"]}" renamed {point.name}')
 
     def col_name(self, c):
+        done = NamedPoint.objects.filter(pk=c['point']).first()
+        if done is not None and done.name and (done.name == c['name'] or done.name.startswith(f'{c["name"]} (')):
+            # named by an earlier apply of this changeset: only the names it could not add then (a language
+            # the database lacked, 2026-12-24)
+            added = self.add_name(done, c['lang'], c['name'], local=True, source=c.get('source'))
+            for n in c['names']:
+                added |= self.add_name(done, n['lang'], n['name'], source=c.get('source'))
+            if added:
+                self.stdout.write(f'  + names of {done}')
+            return
         point = self.found(c['point'], None, quiet=True, at=c.get('was'))
         if point is None:
             return

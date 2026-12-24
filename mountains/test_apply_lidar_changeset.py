@@ -77,6 +77,17 @@ class ApplyTests(TestCase):
         self.run_it(data)
         self.assertEqual((Summit.objects.count(), PointName.objects.count()), before)
 
+    def test_a_second_run_adds_the_names_of_a_language_added_since(self):
+        data = changeset(self.parent, self.col.point)
+        data['col_names'][0]['names'].append(dict(lang='de', name='Rumanowa-Sattel'))
+        self.run_it(data)
+        self.assertFalse(PointName.objects.filter(name='Rumanowa-Sattel').exists())
+        make_language('de', 100)
+        self.run_it(data)
+        self.col.point.refresh_from_db()
+        self.assertEqual(self.col.point.name, 'Rumanove sedlo')
+        self.assertTrue(PointName.objects.filter(point=self.col.point, name='Rumanowa-Sattel').exists())
+
     def test_a_point_renamed_since_is_left_alone(self):
         data = changeset(self.parent, self.col.point)
         data['point_names'][0]['point_name'] = 'Something else'

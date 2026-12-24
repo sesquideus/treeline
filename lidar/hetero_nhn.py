@@ -77,7 +77,7 @@ def job(args):
     for k, i in enumerate(idx):
         if nhp['status'][i] != hetero_nhp.OK or not np.isfinite(nhp['metres'][i]):
             continue
-        model = nhp['source'][i] == 'model' and not G.get('lidar_only')
+        model = nhp['source'][i] == 'model' and not G.get('lidar_only') and i not in G['lidar_set']
         climb = mod if model else lid
         out['frame'][k] = int(model)
 
@@ -121,6 +121,9 @@ def main():
     ap.add_argument('--store', default='/mnt/data/treeline/store/hetero-2026-12-16')
     ap.add_argument('--tile', type=int, default=5000)
     ap.add_argument('--only', help='.npy of top indices: only these (a redo into a fresh folder)')
+    ap.add_argument('--lidar-frame-for', help='.npy of top indices climbed in the lidar frame whatever their NHP source')
+    ap.add_argument('--written', help="graph_db.py's graph-db.npz: a climb ends only on a top it wrote and climbs past the "
+                                      'rest (needles, border tops), as it does past tops under the cutoff')
     ap.add_argument('--limit', type=int, help='only this many tops with an NHP (a trial)')
     a = ap.parse_args()
     log = lambda m: print(f'{time.strftime("%H:%M:%S", time.gmtime())} {m}', flush=True)
@@ -131,6 +134,10 @@ def main():
     N = len(gid)
     W, Wm, off, north, west = int(rn['W']), int(rn['Wm']), int(rn['off']), int(rn['north']), int(rn['west'])
     by_gid = dict(zip(gid.tolist(), range(N)))
+    if a.written:
+        keep = np.load(a.written, allow_pickle=True)['run']
+        by_gid = {int(gid[i]): int(i) for i in keep}
+        log(f'{len(by_gid)} written tops to end on')
     mr0, mc0 = (90 - north) * hetero.ARC, (west + 180) * hetero.ARC     # the model frame's first global row, column
     run = json.load(open(a.run))['summits']
     lat = np.array([s['top'][0] for s in run])
@@ -178,7 +185,7 @@ def main():
     M = hetero_nhp.MaskedModel(hetero_nhp.MODEL_BOX, covered, tiles=12)
     G.update(lidar=nhn.Climb(LidarFrame(read, x0, y0), cutoff=CUTOFF_LIDAR, size=256, max_size=4096),
              model=nhn.Climb(M.frame(), cutoff=CUTOFF_MODEL, size=256, max_size=4096),
-             lidar_only=a.lidar_frame, nhp=nhp, by_gid=by_gid, W=W, off=off, mr0=mr0, mc0=mc0, Wm=Wm)
+             lidar_only=a.lidar_frame, lidar_set=set(np.load(a.lidar_frame_for).tolist()) if a.lidar_frame_for else set(), nhp=nhp, by_gid=by_gid, W=W, off=off, mr0=mr0, mc0=mc0, Wm=Wm)
 
     order = have[np.lexsort((lon[have], np.floor(lon[have] * 4), np.floor(lat[have] * 4)))]
     if a.limit:
